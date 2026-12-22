@@ -1221,6 +1221,7 @@ function summary(r: Check, f: Fields) {
       )[code] ?? 'check.more',
     ),
   )
+  if (r.systemCompat?.issues.length) issues.push(...r.systemCompat.issues)
   if (r.solderless) issues.push(t('detail.checkSolderlessFail', { n: r.solderless }))
   if (r.missing.length)
     issues.push(t('check.missing', { list: r.missing.join(locale === 'zh' ? '、' : ', ') }))

@@ -38,6 +38,10 @@ export type Result = {
     slots: { present: boolean; label_en: string; label_zh: string }[]
   }
   solderless_assessment?: { enabled: boolean; violations: unknown[]; status: string }
+  system_compatibility?: {
+    status: string
+    findings?: { code?: string; severity: string; message_zh: string; message_en: string }[]
+  }
   electrical?: Record<string, { status: string }>
   unresolved_line_count?: number
   lines?: Line[]
@@ -91,6 +95,16 @@ export function summarize(
   const landed = r.region_coverage?.tier === 'verified_landed'
   const electrical = Object.entries(r.electrical ?? {})
   const checked = electrical.length > 0 && electrical.every(([, v]) => v.status === 'pass')
+  const sys = r.system_compatibility
+  const systemCompat =
+    sys && sys.status !== 'not_applicable'
+      ? {
+          status: sys.status,
+          issues: (sys.findings ?? [])
+            .filter((f) => f.severity === 'block' || f.severity === 'degrade' || f.code === 'no_capable_usb_host')
+            .map((f) => (locale === 'zh' ? f.message_zh : f.message_en)),
+        }
+      : undefined
   return {
     landed,
     subtotal: !landed || r.totals?.estimated_landed_cost_usd == null,
@@ -103,6 +117,7 @@ export function summarize(
     savings: landed ? (r.savings_proof?.total_savings_usd ?? null) : null,
     sample: !!r.unlocked_sample_lever,
     checked,
+    ...(systemCompat ? { systemCompat } : {}),
     electrical: electrical.filter(([, v]) => v.status !== 'pass').map(([k]) => k),
     solderless: solder?.violations.length ?? 0,
     solderlessChecked: !!solder?.enabled && solder.status === 'pass',

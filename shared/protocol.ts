@@ -56,6 +56,7 @@ export type Project = {
 export type Check = {
   electrical: string[]
   checked: boolean
+  systemCompat?: { status: string; issues: string[] }
   solderless: number
   solderlessChecked: boolean
   missing: string[]
