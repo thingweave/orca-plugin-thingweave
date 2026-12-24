@@ -10,6 +10,12 @@
   --on: var(--orca-primary-foreground, #fff);
   --ok: #16734f;
   --warning: #965512;
+  --sku-fg: #111827;
+  --sop-pending: #ca8a04;
+  --sop-running: #0284c7;
+  --sop-completed: #16a34a;
+  --sop-failed: #dc2626;
+  --sop-unknown: #d97706;
   font: 13px/1.5
     var(--orca-font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', system-ui, sans-serif);
   color: var(--ink);
@@ -27,6 +33,12 @@
   --on: var(--orca-primary-foreground, #152248);
   --ok: #7ddbb3;
   --warning: #f6c282;
+  --sku-fg: #ffffff;
+  --sop-pending: #facc15;
+  --sop-running: #38bdf8;
+  --sop-completed: #22c55e;
+  --sop-failed: #f87171;
+  --sop-unknown: #f59e0b;
 }
 * {
   box-sizing: border-box;
@@ -560,6 +572,64 @@ ul {
   gap: 4px;
   background: var(--soft);
 }
+.updateBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 8px var(--g);
+  border-bottom: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+  font-size: 12px;
+}
+.updateInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 180px;
+  overflow-wrap: anywhere;
+}
+.updateTitle {
+  color: var(--ink);
+  font-weight: 600;
+  font-size: 12px;
+}
+.updateHint {
+  font-size: 11.5px;
+}
+.updateActions,
+.bannerActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.updateActions button,
+.bannerActions button {
+  font-size: 11.5px;
+  padding: 4px 8px;
+}
+.authBanner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 8px var(--g);
+  border-bottom: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--warning) 10%, var(--bg));
+  color: var(--warning);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.authBanner .bannerText {
+  flex: 1 1 180px;
+}
+.authBanner .outline {
+  color: var(--ink);
+  background: var(--bg);
+}
 .sample {
   border-radius: 6px;
   padding: 9px;
@@ -585,6 +655,269 @@ ul {
 }
 .partName .muted:empty {
   display: none;
+}
+.partSku {
+  color: var(--sku-fg);
+  font-weight: 600;
+  font-family: var(--orca-font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  letter-spacing: 0.01em;
+}
+.part.partPendingChange {
+  background: color-mix(in srgb, var(--sop-pending) 8%, transparent);
+  border-inline-start: 3px solid var(--sop-pending);
+  padding-inline-start: 8px;
+}
+.partSop {
+  position: relative;
+  flex-basis: 100%;
+  margin-top: 4px;
+}
+.sopTrigger {
+  display: inline-flex;
+  flex-direction: column;
+  max-width: 100%;
+  border-radius: 6px;
+  outline-offset: 2px;
+}
+.sopSummary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+}
+.sopDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  display: inline-block;
+  background: var(--sop-pending);
+}
+.sopIcon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.sop-pending {
+  color: var(--sop-pending);
+}
+.sop-running {
+  color: var(--sop-running);
+}
+.sop-completed {
+  color: var(--sop-completed);
+}
+.sop-failed {
+  color: var(--sop-failed);
+}
+.sop-unknown {
+  color: var(--sop-unknown);
+}
+.sopSpinner {
+  animation: sopSpin 0.9s linear infinite;
+}
+@keyframes sopSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.sopStatusLabel {
+  font-weight: 600;
+}
+.sopAction {
+  color: var(--sop-running);
+  font-size: 11.5px;
+}
+.sopError {
+  color: var(--sop-failed);
+  font-size: 11.5px;
+}
+.sopCount {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.sopRetryBtn {
+  font-size: 11px;
+  padding: 2px 6px;
+  color: var(--sop-failed);
+  border-color: color-mix(in srgb, var(--sop-failed) 45%, transparent);
+}
+.sopPopover {
+  display: none;
+  position: absolute;
+  left: 0;
+  top: calc(100% + 4px);
+  z-index: 6;
+  width: min(300px, calc(100vw - 32px));
+  max-width: 100%;
+  padding: 10px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--ink);
+  box-shadow: 0 10px 28px #0004;
+  font-size: 12px;
+}
+.sopTrigger:hover .sopPopover,
+.sopTrigger:focus-within .sopPopover {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sopPopoverHead,
+.sopPopoverFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sopStepList {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.sopStep {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.sopStepText {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.sopStepDetail {
+  font-size: 11px;
+  color: var(--muted);
+}
+.sopStlBadge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--soft);
+}
+.sopStl-verified {
+  color: var(--sop-completed);
+}
+.sopStl-unverified {
+  color: var(--sop-unknown);
+}
+.sopStl-not_applicable {
+  color: var(--muted);
+}
+.proposalBar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--sop-pending) 50%, var(--edge));
+  background: color-mix(in srgb, var(--sop-pending) 10%, var(--bg));
+}
+.proposalBar.is-conflict,
+.proposalBar.is-failed {
+  border-color: color-mix(in srgb, var(--sop-failed) 55%, var(--edge));
+  background: color-mix(in srgb, var(--sop-failed) 10%, var(--bg));
+}
+.proposalInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.proposalActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.proposalActions button {
+  font-size: 12px;
+  padding: 5px 9px;
+}
+.bridgeNotice {
+  font-size: 11.5px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.diffList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 48vh;
+  overflow: auto;
+}
+.diffRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.diffTag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--soft);
+  flex: none;
+}
+.diffTag-add {
+  color: var(--sop-completed);
+}
+.diffTag-update {
+  color: var(--sop-running);
+}
+.diffTag-remove {
+  color: var(--sop-failed);
+}
+.diffDetail {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+.diffBefore {
+  color: var(--sop-failed);
+  text-decoration: line-through;
+}
+.diffAfter {
+  color: var(--sop-completed);
+}
+.diffSectionTitle {
+  font-size: 12px;
+  color: var(--ink);
+  margin-top: 4px;
+}
+.diffPayloadSection {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 4px;
+}
+.diffRawPayload {
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: var(--soft);
+  color: var(--ink);
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow: auto;
 }
 dialog {
   width: min(354px, calc(100% - 24px));

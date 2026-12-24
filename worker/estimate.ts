@@ -1,4 +1,16 @@
 import { parseBomTable } from '../shared/localizer-runtime.ts'
+import {
+  buildBotRequestKey,
+  buildLineKey,
+  computeBomSnapshotHash,
+  deriveItemSopProgress,
+  normalizeHealthSummary,
+  normalizeStlVerificationState,
+  type BotTaskEnvelope,
+  type ItemSopProgress,
+  type SopStep,
+  type StlVerificationState,
+} from '../shared/bot-loop-contract.ts'
 import type { Detail, Task } from '../shared/protocol.ts'
 import { translate } from '../shared/i18n.ts'
 import type { Check, Fields, Locale } from '../shared/protocol.ts'
@@ -180,7 +192,7 @@ export function bomCsv(source: string | Part[]) {
   return ['name,quantity,mpn,supplier_part,supplier,designator,locked,notes', ...rows, ''].join('\n')
 }
 
-export function taskBrief(d: Detail, task: Task, terminal = false) {
+export function taskBrief(d: Detail, task: Task, terminal = false, confirmOnly = false) {
   const { fields: f, check } = d
   const zh = task.locale === 'zh'
   const tr = (cn: string, en: string) => (zh ? cn : en)
@@ -221,10 +233,15 @@ export function taskBrief(d: Detail, task: Task, terminal = false) {
     .join(zh ? '，' : ', ')
   const intro = [f.title, 'project_id=' + d.id, 'hardware/bom.csv'].join(' · ')
   const goal = [objective, task.customNote?.trim(), f.purpose].filter(Boolean).join(' · ')
-  const end = tr(
-    '先调用 project_bind({ project_id }) 绑定云端项目；若修改了 hardware/bom.csv，完成后调用 localize_hardware_bom 回推云端复核。',
-    'Bind first with project_bind({ project_id }); if you modify hardware/bom.csv, run localize_hardware_bom to re-verify in ThingWeave.',
-  )
+  const end = confirmOnly
+    ? tr(
+        '仅分析并输出候选物料清单变更供用户审查；未经用户明确确认，严禁修改 hardware/bom.csv 或调用 localize_hardware_bom 自动回写云端。',
+        'Analyze and output candidate BOM changes for user review only; do NOT modify hardware/bom.csv or call localize_hardware_bom to auto-write back without explicit user confirmation.',
+      )
+    : tr(
+        '先调用 project_bind({ project_id }) 绑定云端项目；若修改了 hardware/bom.csv，完成后调用 localize_hardware_bom 回推云端复核。',
+        'Bind first with project_bind({ project_id }); if you modify hardware/bom.csv, run localize_hardware_bom to re-verify in ThingWeave.',
+      )
   if (!terminal) return [intro, goal, lines.join('\n'), constraints, end].filter(Boolean).join('\n\n')
   const brief = [
     intro,
@@ -236,6 +253,150 @@ export function taskBrief(d: Detail, task: Task, terminal = false) {
     .filter(Boolean)
     .join(' · ')
   return (brief.slice(0, 1197 - end.length) + ' · ' + end)
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ')
+    .replace(/[;&|$`<>!(){}'"\\]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0xfee0))
+}
+
+export function buildBotEnvelope(args: {
+  detail: Detail
+  task: Task
+  workspaceId: string
+  targetSessionId: string
+  taskRunId?: string
+  selectedLineKeys?: string[]
+  stlVerificationState?: StlVerificationState
+}): BotTaskEnvelope {
+  const { detail, task, workspaceId, targetSessionId } = args
+  const bomSnapshotHash = computeBomSnapshotHash(detail.fields.materials)
+  const selectedLineKeys = args.selectedLineKeys?.length
+    ? args.selectedLineKeys
+    : (detail.check?.lines ?? []).map((line, i) => buildLineKey(line.name, i, line.sku))
+  const requestKey = buildBotRequestKey({
+    projectId: detail.id,
+    recordRevision: detail.revision,
+    bomSnapshotHash,
+    intent: task.intent,
+    selectedLineKeys,
+    customNote: task.customNote,
+  })
+  const stlVerificationState = normalizeStlVerificationState(
+    args.stlVerificationState,
+    Boolean(detail.enclosure || task.intent === 'enclosure_fit'),
+  )
+  const healthSummary = normalizeHealthSummary(detail.check, undefined, stlVerificationState)
+  const currency = detail.fields.budget?.currency ?? 'USD'
+  return {
+    schemaVersion: 1,
+    taskRunId: args.taskRunId || crypto.randomUUID(),
+    requestKey,
+    projectId: detail.id,
+    projectTitle: detail.fields.title,
+    recordRevision: detail.revision,
+    bomSnapshotSeq: detail.seq,
+    bomSnapshotHash,
+    targetSessionId,
+    workspaceId,
+    intent: task.intent,
+    ...(task.customNote?.trim() ? { customNote: task.customNote.trim() } : {}),
+    selectedLineKeys,
+    conditions: {
+      shippingCountry: detail.fields.country || null,
+      budget: detail.fields.budget,
+      quantity: detail.fields.qty,
+      solderless: detail.fields.solderless,
+      ...(detail.enclosure ? { enclosure: detail.enclosure } : {}),
+    },
+    healthSummary,
+    quoteSummary: {
+      currency,
+      totalUsd: detail.check?.usd ?? null,
+      landed: detail.check?.landed ?? false,
+      subtotalOnly: detail.check?.subtotal ?? true,
+      unpricedCount: detail.check?.unpriced ?? 0,
+      savingsUsd: detail.check?.savings ?? null,
+    },
+    stlVerificationState,
+    writebackPolicy: 'confirm_required',
+    bridgeMode: 'terminal_workspace_bridge',
+    createdAt: new Date().toISOString(),
+  }
+}
+
+export function buildInitialItemSopProgress(
+  detail: Detail,
+  locale: Locale,
+  stlVerificationState: StlVerificationState,
+): ItemSopProgress[] {
+  const zh = locale === 'zh'
+  const lines = detail.check?.lines ?? []
+  const now = new Date().toISOString()
+  return lines.map((line, idx) => {
+    const steps: SopStep[] = [
+      {
+        id: 'context',
+        label: zh ? '读取项目版本与约束' : 'Read project revision & constraints',
+        status: 'pending' as const,
+        updatedAt: now,
+      },
+      {
+        id: 'spec',
+        label: zh ? '核对型号规格与电气兼容' : 'Verify part spec & electrical compatibility',
+        status: 'pending' as const,
+        updatedAt: now,
+      },
+      {
+        id: 'supply',
+        label: zh ? '核对区域供货与价格' : 'Check regional supply & pricing',
+        status: 'pending' as const,
+        updatedAt: now,
+      },
+      {
+        id: 'stage',
+        label: zh ? '生成待确认变更提案' : 'Stage proposal for confirmation',
+        status: 'pending' as const,
+        updatedAt: now,
+      },
+    ]
+    if (stlVerificationState !== 'not_applicable') {
+      steps.splice(3, 0, {
+        id: 'stl',
+        label: zh ? '核对结构/STL 装配尺寸' : 'Verify enclosure / STL fit',
+        status: 'pending' as const,
+        detail:
+          stlVerificationState === 'unverified'
+            ? zh
+              ? 'STL 尚未实测校验'
+              : 'STL not yet measured/verified'
+            : undefined,
+        updatedAt: now,
+      })
+    }
+    return deriveItemSopProgress({
+      lineKey: buildLineKey(line.name, idx, line.sku),
+      partName: line.name,
+      sku: line.sku || undefined,
+      steps,
+      stlVerificationState,
+      updatedAt: now,
+    })
+  })
+}
+
+export function botBridgeBrief(
+  envelope: Pick<BotTaskEnvelope, 'projectId' | 'recordRevision' | 'taskRunId' | 'targetSessionId'>,
+  inboxPath: string,
+  locale: Locale,
+  terminal = true,
+): string {
+  const zh = locale === 'zh'
+  const head = `[ThingWeave Orca Bot Bridge] project=${envelope.projectId} rev=${envelope.recordRevision} run=${envelope.taskRunId} session=${envelope.targetSessionId}`
+  const body = zh
+    ? `完整任务信封已写入 ${inboxPath}。请按逐项 SOP 处理并将进度与候选变更写入 .thingweave/bot-runs/${envelope.taskRunId}.json；未经用户确认严禁自动修改 hardware/bom.csv 或调用 auto 落库。`
+    : `Full task envelope written to ${inboxPath}. Process per-item SOP and write progress/proposals to .thingweave/bot-runs/${envelope.taskRunId}.json; do NOT auto-edit hardware/bom.csv or auto-save until user confirms.`
+  const combined = `${head} · ${body}`
+  if (!terminal) return combined
+  return combined
+    .slice(0, 1180)
     .replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ')
     .replace(/[;&|$`<>!(){}'"\\]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0xfee0))
 }

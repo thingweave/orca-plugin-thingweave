@@ -16,7 +16,7 @@ function sanitized<T>(value: T): T {
     }),
   )
 }
-let stop: (() => void) | undefined
+let stop: (() => Promise<void>) | undefined
 export default async function activate(api: Host) {
   const send = createThingWeaveClient()
   let tail = Promise.resolve()
@@ -32,7 +32,7 @@ export default async function activate(api: Host) {
     api,
     send,
     async (action) => {
-      if (action !== 'cancel') await studio.clear()
+      if (action === 'login' || action === 'expired') await studio.clear()
       if (action === 'login') {
         await studio.refresh(true, true)
       }
@@ -42,7 +42,11 @@ export default async function activate(api: Host) {
     serial,
   )
   const studio = engine(api, auth, mcp(send, auth.authorize), send)
-  stop = auth.close
+  stop = async () => {
+    studio.close()
+    auth.close()
+    await auth.flushPersist(2500)
+  }
   await auth.init()
   await studio.init()
   api.hooks?.on('agent.launch.before', (event, next) => {
@@ -68,14 +72,15 @@ export default async function activate(api: Host) {
           studio.fail(error)
           if (name !== 'studio.snapshot') studio.notify()
           throw new Error(
-            error instanceof Error && error.message === 'pilot_capacity_limit'
+            error instanceof Error &&
+              (error.message === 'pilot_capacity_limit' || error.message === 'proposal_stale')
               ? error.message
               : 'Studio request failed',
           )
         }
       }),
     )
-  api.panels.handle('auth.begin', auth.begin)
+  api.panels.handle('auth.begin', () => serial(() => auth.begin()))
   handle('auth.signOut', async () => {
     try {
       await auth.logout()
@@ -85,8 +90,13 @@ export default async function activate(api: Host) {
     }
     return studio.snapshot()
   })
+  handle('auth.retry', studio.retryAuth)
+  handle('update.dismiss', (v) => studio.dismissUpdate(v.version))
   handle('auth.completeManual', (v) => auth.complete(v.flowId, v.callbackUrl))
   handle('studio.snapshot', async (v) => {
+    if (!auth.view().session) await studio.hydrateAuth()
+    else await auth.retryPersist()
+    void studio.checkForUpdate()
     if (v?.refresh) await studio.refresh()
     return studio.snapshot(true)
   })
@@ -108,6 +118,10 @@ export default async function activate(api: Host) {
   handle('workspace.createAndLink', studio.createAndLink)
   handle('workspace.listTerminals', studio.listTerminals)
   handle('agent.dispatch', studio.dispatch)
+  handle('bot.getState', studio.botGetState)
+  handle('bot.stageProposal', studio.botStageProposal)
+  handle('bot.confirmWriteback', studio.botConfirmWriteback)
+  handle('bot.dismissProposal', studio.botDismissProposal)
   handle('bom.syncToRepo', studio.syncToRepo)
   handle('workspace.link', (v) => studio.link(v.id, v.workspace))
   handle('workspace.openLinked', studio.open)
@@ -123,7 +137,8 @@ export default async function activate(api: Host) {
       }),
     )
 }
-export function deactivate() {
-  stop?.()
+export async function deactivate() {
+  const fn = stop
   stop = undefined
+  await fn?.()
 }

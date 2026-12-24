@@ -1,6 +1,6 @@
 # ThingWeave Studio for Orca
 
-Version `0.11.1` runs in Orca 1.4.291 and later. In the sidebar, choose **Quick Estimate** and paste a parts list or click an example to check compatibility and regional prices. This sends the list to ThingWeave’s public Model Context Protocol (MCP) endpoint. The latest unsigned estimate stays on this device. Sign in with edit access to save it as a cloud project.
+Version `0.11.3` runs in Orca 1.4.291 and later. In the sidebar, choose **Quick Estimate** and paste a parts list or click an example to check compatibility and regional prices. This sends the list to ThingWeave’s public Model Context Protocol (MCP) endpoint. The latest unsigned estimate stays on this device. Sign in with edit access to save it as a cloud project.
 
 Studio uses Chinese if your browser or Orca lists Chinese as a language, or if a project title contains Chinese characters. Otherwise, Studio uses English. Select **中文** or **EN** in the top bar to override this choice. Studio remembers your selection on this device even after you sign out.
 

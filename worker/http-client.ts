@@ -14,6 +14,7 @@ export function createThingWeaveClient({
     path:
       | '/api/studio/trash/purge'
       | '/api/studio/trash/empty'
+      | '/api/plugin-release/orca'
       | '/oauth/register'
       | '/oauth/token'
       | '/mcp/whoami'
@@ -21,14 +22,25 @@ export function createThingWeaveClient({
       | '/mcp',
     body?: unknown,
     access?: string,
+    signal?: AbortSignal,
   ): Promise<T> {
     const headers = new Headers({ Accept: 'application/json, text/event-stream' })
-    if (path === '/mcp/whoami') headers.set('Accept', 'application/json')
+    if (path === '/mcp/whoami' || path === '/api/plugin-release/orca') headers.set('Accept', 'application/json')
     if (path.startsWith('/api/studio/')) headers.set('X-ThingWeave-Studio', '1')
     if (testOptOut) for (const name of ['X-ThingWeave-Test-Opt-Out', 'DNT', 'Sec-GPC']) headers.set(name, '1')
-    if (access && path !== '/mcp/public') headers.set('Authorization', 'Bearer ' + access)
+    if (access && path !== '/mcp/public' && path !== '/api/plugin-release/orca')
+      headers.set('Authorization', 'Bearer ' + access)
     const form = body instanceof URLSearchParams
     if (body) headers.set('Content-Type', form ? 'application/x-www-form-urlencoded' : 'application/json')
+    const controller = new AbortController()
+    const timeoutMs = path === '/api/plugin-release/orca' ? 4000 : 12000
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    timer.unref?.()
+    const onAbort = () => controller.abort()
+    if (signal) {
+      if (signal.aborted) controller.abort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
     let response: Response
     try {
       response = await transport(origin + path, {
@@ -36,17 +48,22 @@ export function createThingWeaveClient({
         headers,
         body: form ? body : JSON.stringify(body),
         redirect: 'error',
-        signal: AbortSignal.timeout(12000),
+        signal: controller.signal,
       })
     } catch {
       throw new Failure(503)
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
     }
     const data = await response.json().catch(() => null)
-    if (!response.ok || !data)
-      throw new Failure(
-        response.ok ? 502 : response.status,
-        data?.error === 'invalid_grant' ? 'invalid_grant' : undefined,
-      )
+    const errorCode =
+      response.status === 400 && data?.error === 'invalid_grant'
+        ? 'invalid_grant'
+        : response.status === 401 && data?.error === 'invalid_client'
+          ? 'invalid_client'
+          : undefined
+    if (!response.ok || !data) throw new Failure(response.ok ? 502 : response.status, errorCode)
     return data
   }
   return send

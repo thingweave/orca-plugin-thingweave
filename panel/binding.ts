@@ -88,3 +88,24 @@ export function debounce(d: Editor, action: () => void) {
   clearTimeout(d.timer)
   d.timer = setTimeout(action, 600)
 }
+export function createAdaptivePoller(options: {
+  activeMs: number
+  idleMs: number
+  isActive: () => boolean
+  tick: () => void
+}) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  function schedule() {
+    clearTimeout(timer)
+    const delay = options.isActive() ? options.activeMs : options.idleMs
+    timer = setTimeout(() => {
+      options.tick()
+      schedule()
+    }, delay)
+  }
+  return {
+    start: schedule,
+    nudge: schedule,
+    stop: () => clearTimeout(timer),
+  }
+}
