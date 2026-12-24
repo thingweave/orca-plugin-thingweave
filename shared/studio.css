@@ -623,12 +623,103 @@ ul {
   font-size: 12px;
   overflow-wrap: anywhere;
 }
+.authBanner.info {
+  background: var(--soft);
+  color: var(--ink);
+}
 .authBanner .bannerText {
   flex: 1 1 180px;
 }
 .authBanner .outline {
   color: var(--ink);
   background: var(--bg);
+}
+.loginBar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px var(--g);
+  border-bottom: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg));
+  font-size: 12px;
+}
+.loginHead {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.loginSpinner {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  margin-top: 2px;
+  border-radius: 999px;
+  border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-top-color: var(--accent);
+  animation: loginSpin 0.8s linear infinite;
+}
+@keyframes loginSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .loginSpinner {
+    animation: none;
+  }
+}
+.loginText {
+  color: var(--ink);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.loginActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.loginActions button {
+  font-size: 11.5px;
+  padding: 4px 8px;
+  background: var(--bg);
+  color: var(--ink);
+}
+.loginManual {
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: var(--bg);
+  overflow: hidden;
+}
+.loginManual > summary {
+  padding: 6px 10px;
+  line-height: 1.45;
+  font-size: 11.5px;
+  color: var(--muted);
+  background: var(--soft);
+  border-bottom: 0;
+}
+.loginManual[open] > summary {
+  border-bottom: 1px solid var(--edge);
+  color: var(--ink);
+}
+.loginManualBody {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 10px;
+}
+.loginManualBody .wide {
+  width: 100%;
+  padding: 6px 8px;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 12px;
+}
+.loginManualBody .loginFinishBtn {
+  align-self: flex-start;
+  font-size: 12px;
+  padding: 5px 10px;
 }
 .sample {
   border-radius: 6px;

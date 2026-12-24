@@ -74,9 +74,21 @@ let quick: Fields = { ...blank },
   fresh: Fields = { ...blank },
   result: Check | undefined
 let flow: { authorizeUrl: string; flowId: string } | undefined,
-  paste = false,
+  manualOpen = false,
+  manualTimer: ReturnType<typeof setTimeout> | undefined,
+  pasteDraft = '',
   waiting = false,
   quickRun = 0
+const isSigningIn = () => Boolean(flow || waiting || state?.auth.status === 'signing_in')
+function resetLoginFlow() {
+  if (manualTimer !== undefined) {
+    clearTimeout(manualTimer)
+    manualTimer = undefined
+  }
+  flow = undefined
+  manualOpen = false
+  pasteDraft = ''
+}
 let manual = new Set<keyof Fields>()
 const signed = () => !!state.auth.session
 const writable = () => signed() && state.auth.canWrite
@@ -725,41 +737,89 @@ function trashDrawer(rows: Project[]) {
 async function signIn() {
   if (waiting) return
   waiting = true
+  resetLoginFlow()
   draw()
   try {
     flow = await rpc('auth.begin', undefined)
+    if (state && state.auth.status !== 'authenticated') {
+      state = {
+        ...state,
+        auth: {
+          ...state.auth,
+          status: 'signing_in',
+          flowNotice: undefined,
+          pollError: undefined,
+        },
+      }
+    }
     const id = flow.flowId
     await external(flow.authorizeUrl)
-    setTimeout(() => {
+    manualTimer = setTimeout(() => {
+      manualTimer = undefined
       if (flow?.flowId === id) {
-        paste = true
+        manualOpen = true
         draw()
       }
-    }, 15000)
+    }, 20000)
   } finally {
     waiting = false
     draw()
   }
 }
+async function cancelSignIn() {
+  resetLoginFlow()
+  const next = await rpc('auth.cancelFlow', undefined)
+  apply(next)
+}
 function loginBar() {
-  const box = group('block')
-  if (!flow) return box
-  box.append(button(t('auth.retry'), () => external(flow!.authorizeUrl), 'outline'))
-  if (paste) {
+  const box = group('loginBar')
+  const head = group('loginHead')
+  const spinner = el('span', 'loginSpinner')
+  spinner.setAttribute('aria-hidden', 'true')
+  head.append(spinner, label(t('auth.waitingBrowser'), 'loginText'))
+  const actions = group('loginActions')
+  if (flow?.authorizeUrl) {
+    const url = flow.authorizeUrl
+    actions.append(button(t('auth.reopenBrowser'), () => external(url), 'outline loginReopenBtn'))
+  }
+  actions.append(button(t('auth.cancelSignIn'), () => cancelSignIn(), 'outline loginCancelBtn'))
+  box.append(head, actions)
+  if (flow) {
+    const details = el('details', 'loginManual')
+    details.open = manualOpen
+    details.append(el('summary', '', t('auth.manualSummary')))
+    const body = group('loginManualBody')
     const input = el('input', 'wide')
     input.type = 'password'
     input.autocomplete = 'off'
+    input.value = pasteDraft
     input.placeholder = t('auth.fallbackPaste')
-    box.append(
-      label(input.placeholder),
+    input.setAttribute('aria-label', input.placeholder)
+    input.oninput = () => {
+      pasteDraft = input.value
+    }
+    const activeFlowId = flow.flowId
+    body.append(
+      label(input.placeholder, 'muted'),
       input,
-      button(t('auth.finish'), async () => {
-        const callbackUrl = input.value
-        input.value = ''
-        if (!(await rpc('auth.completeManual', { callbackUrl, flowId: flow!.flowId }))) throw new Error()
-        await pull(false)
-      }),
+      button(
+        t('auth.finish'),
+        async () => {
+          const callbackUrl = input.value
+          input.value = ''
+          pasteDraft = ''
+          if (!(await rpc('auth.completeManual', { callbackUrl, flowId: activeFlowId })))
+            throw new Error()
+          await pull(false)
+        },
+        'filled loginFinishBtn',
+      ),
     )
+    details.append(body)
+    details.ontoggle = () => {
+      if (details.open !== manualOpen) manualOpen = details.open
+    }
+    box.append(details)
   }
   return box
 }
@@ -840,13 +900,14 @@ function top() {
       languageSwitch(),
     )
   if (!signed()) {
+    const signing = isSigningIn()
     const login = button(
       '',
       signIn,
       'outline login',
-      t(waiting || flow ? 'topbar.signingIn' : 'topbar.signIn'),
+      t(signing ? 'topbar.signingIn' : 'topbar.signIn'),
     )
-    if (waiting || flow) login.append(label(t('topbar.signingIn'), 'truncate'))
+    if (signing) login.append(label(t('topbar.signingIn'), 'truncate'))
     else login.append(label(t('topbar.signIn'), 'full'), label(t('topbar.signInShort'), 'short'))
     return group('top', el('strong', 'brand', 'ThingWeave Studio'), spacer, languageSwitch(), login)
   }
@@ -1647,7 +1708,8 @@ function workbench(d: Editor) {
   if (detail.seq) {
     bom.append(button(t('detail.storeCartsWeb'), () => projectWeb(detail.id, detail.seq), 'outline'))
     const past = el('details')
-    past.append(el('summary', '', t('detail.historyTitle', { n: detail.history.length })))
+    past.open = d.historyOpen
+    past.append(el('summary', '', t('detail.historyTitle', { n: detail.history.length || detail.seq })))
     for (const item of detail.history)
       past.append(
         button(
@@ -1656,6 +1718,25 @@ function workbench(d: Editor) {
           'option',
         ),
       )
+    past.ontoggle = () => {
+      if (past.open === d.historyOpen) return
+      d.historyOpen = past.open
+      if (past.open && !d.historyLoaded && !d.historyLoading && !detail.history.length) {
+        d.historyLoading = true
+        void rpc('project.history', { id: detail.id })
+          .then((items) => {
+            if (d === current() && d.base.id === detail.id) {
+              d.base = { ...d.base, history: items }
+              d.historyLoaded = true
+              draw()
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            d.historyLoading = false
+          })
+      }
+    }
     bom.append(past)
   }
   box.append(bom)
@@ -2015,9 +2096,10 @@ function apply(next: Snapshot, render = true) {
     }
   }
   locale = setDocumentLocale(pendingLocale ?? panelLocale(next))
-  if (state.auth.status !== 'signing_in') {
-    flow = undefined
-    paste = false
+  if (!waiting && state.auth.status !== 'signing_in') {
+    resetLoginFlow()
+  } else if (state.auth.status === 'signing_in' && state.auth.pollError) {
+    manualOpen = true
   }
   if (suggestedId && suggestedId !== next.focusedLinkedProjectId) suggestedId = ''
   if (next.openId) run(() => open(next.openId!))
@@ -2031,12 +2113,12 @@ async function pull(force: boolean) {
     const before = d.base
     const lang = locale
     const row = state.projects.find((p) => p.id === active)
-    const unchanged =
-      force &&
+    const unchanged = Boolean(
       row &&
-      row.latest_snapshot_seq === before.seq &&
-      row.record_revision === before.revision &&
-      row.title === before.fields.title
+        row.latest_snapshot_seq === before.seq &&
+        row.record_revision === before.revision &&
+        row.title === before.fields.title,
+    )
     if (!unchanged) {
       const cloud = await rpc('project.get', { id: d.base.id, locale })
       if (!d.saving && d === current() && before === d.base && lang === locale) {
@@ -2096,6 +2178,12 @@ function authBanner() {
     }
     if (state.auth.temporary) return el('p', 'notice', t('auth.keyringUnavailable'))
     return null
+  }
+  if (state.auth.flowNotice === 'cancelled') {
+    return group('authBanner info', label(t('auth.signInCancelled'), 'bannerText'))
+  }
+  if (state.auth.flowNotice === 'timed_out') {
+    return group('authBanner warn', label(t('auth.signInTimedOut'), 'bannerText'))
   }
   if (state.auth.reason === 'keyring_read_failed' || state.auth.reason === 'keyring_unavailable') {
     return group(
@@ -2163,9 +2251,12 @@ function draw() {
         : list()
   root.replaceChildren(head)
   if (state.update) root.append(updateBar())
-  if (flow) root.append(loginBar())
-  const banner = authBanner()
-  if (banner) root.append(banner)
+  if (flow || state.auth.status === 'signing_in') {
+    root.append(loginBar())
+  } else {
+    const banner = authBanner()
+    if (banner) root.append(banner)
+  }
   if (problem) root.append(el('p', 'notice warn', t('error')))
   root.append(page)
   if (restore?.key && !document.querySelector('dialog[open]')) {
@@ -2228,6 +2319,9 @@ root.replaceChildren(...Array.from({ length: 5 }, () => group('skeleton')))
 subscribe(
   () => state,
   (force) => run(() => pull(force)),
+  () => {
+    void rpc('auth.pollNow', undefined).catch(() => {})
+  },
 )
 run(async () => {
   await pull(false)

@@ -390,6 +390,18 @@ export const copy = {
   ],
   'auth.retryReadBtn': ['重试', 'Retry'],
   'auth.signInAgainBtn': ['重新登录', 'Sign in again'],
+  'auth.waitingBrowser': [
+    '请在浏览器中确认登录，完成后这里会自动更新。',
+    'Confirm sign-in in your browser. Studio will update automatically.',
+  ],
+  'auth.reopenBrowser': ['重新打开登录页', 'Reopen sign-in page'],
+  'auth.cancelSignIn': ['取消', 'Cancel'],
+  'auth.manualSummary': ['长时间未自动完成？', 'Taking too long?'],
+  'auth.signInTimedOut': [
+    '登录已超时，请重新点击登录。',
+    'Sign-in timed out. Click Sign in to try again.',
+  ],
+  'auth.signInCancelled': ['已取消登录', 'Sign-in cancelled'],
   'auth.fallbackPaste': [
     '浏览器没自动跳回？把浏览器地址栏的链接粘到这里完成登录',
     "Browser didn't return? Paste the page link from your browser",

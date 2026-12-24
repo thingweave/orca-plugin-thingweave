@@ -29,7 +29,11 @@ export async function external(url: string) {
   if (new URL(url).origin !== 'https://thingweave.com' || !frame.host.has('shell.openExternal')) return false
   return (await frame.shell?.openExternal(url).catch(() => null))?.opened ?? false
 }
-export function subscribe(current: () => Snapshot | undefined, pull: (force: boolean) => void) {
+export function subscribe(
+  current: () => Snapshot | undefined,
+  pull: (force: boolean) => void,
+  onResumeSigningIn?: () => void,
+) {
   frame.on('theme', (theme) => {
     document.documentElement.className = theme.colorScheme
   })
@@ -39,7 +43,12 @@ export function subscribe(current: () => Snapshot | undefined, pull: (force: boo
   })
   let last = Date.now()
   const resume = () => {
-    if (!document.hidden && Date.now() - last > 5000) {
+    if (document.hidden) return
+    if (current()?.auth.status === 'signing_in') {
+      onResumeSigningIn?.()
+      return
+    }
+    if (Date.now() - last > 5000) {
       last = Date.now()
       pull(true)
     }
@@ -65,6 +74,9 @@ export function edit(detail: Detail) {
     editing: false,
     conflict: false,
     saving: false,
+    historyOpen: false,
+    historyLoaded: detail.history.length > 0,
+    historyLoading: false,
     timer: undefined as ReturnType<typeof setTimeout> | undefined,
   }
 }
@@ -82,7 +94,14 @@ export function merge(d: Editor, cloud: Detail, submitted?: Mutation) {
     d.conflict = true
   for (const key of Object.keys(cloud.fields) as (keyof Fields)[])
     if (!d.dirtyFields.has(key)) Object.assign(d.fields, { [key]: cloud.fields[key] })
-  if (!d.conflict) d.base = cloud
+  if (!d.conflict) {
+    if (cloud.seq === d.base.seq && d.historyLoaded && !cloud.history.length) {
+      d.base = { ...cloud, history: d.base.history }
+    } else {
+      if (cloud.seq !== d.base.seq) d.historyLoaded = cloud.history.length > 0
+      d.base = cloud
+    }
+  }
 }
 export function debounce(d: Editor, action: () => void) {
   clearTimeout(d.timer)
