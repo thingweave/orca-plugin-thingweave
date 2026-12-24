@@ -8,7 +8,7 @@ import type {
   StagedBomProposal,
 } from './bot-loop-contract.ts'
 
-export const STUDIO_VERSION = '0.11.3'
+export const STUDIO_VERSION = '0.11.4'
 export const UPDATE_COMMAND = 'orca plugin update thingweave.thingweave'
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/
 export function compareSemver(a: string, b: string): -1 | 0 | 1 | null {
@@ -155,6 +155,8 @@ export type Snapshot = {
     session: string
     reason?: 'keyring_unavailable' | 'keyring_read_failed' | 'session_expired'
     persistPending?: boolean
+    flowNotice?: 'cancelled' | 'timed_out'
+    pollError?: boolean
   }
   update?: { currentVersion: string; latestVersion: string; command: string }
   projects: Project[]
@@ -184,12 +186,15 @@ export type Requests = {
   'locale.set': [{ locale: Locale | null }, Snapshot]
   'projects.refresh': [undefined, Snapshot]
   'auth.begin': [undefined, { authorizeUrl: string; flowId: string }]
+  'auth.pollNow': [undefined, boolean]
+  'auth.cancelFlow': [undefined, Snapshot]
   'auth.completeManual': [{ flowId: string; callbackUrl: string }, boolean]
   'auth.signOut': [undefined, Snapshot]
   'auth.retry': [Record<string, never> | undefined, Snapshot]
   'update.dismiss': [{ version: string }, Snapshot]
   'project.create': [Draft, Detail]
   'project.get': [{ id: string; locale: Locale; snapshot?: number }, Detail]
+  'project.history': [{ id: string }, Detail['history']]
   'project.patch': [Mutation, Snapshot]
   'project.estimateBom': [Mutation, Snapshot]
   'project.setArchived': [{ id: string; archived: boolean }, Snapshot]

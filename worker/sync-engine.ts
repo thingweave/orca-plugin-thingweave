@@ -189,6 +189,7 @@ type Remote = {
     }
   }
   latest_bom_snapshot?: { snapshot_seq: number }
+  latest_snapshot?: Saved | null
   requirement_impact_review?: {
     affected_parts: ImpactPart[]
     changed_constraints: { shipping_country: string | null; solderless_required: boolean }
@@ -197,6 +198,7 @@ type Remote = {
 type Pending = Mutation & { rejected?: boolean }
 type Cache = { session: string; projects: Project[]; connections: Record<string, string> }
 type Saved = {
+  snapshot?: { snapshot_seq?: number }
   input?: Record<string, unknown> & {
     pasted_bom?: string
     items?: Part[]
@@ -249,6 +251,9 @@ export function engine(
 ) {
   const runId = crypto.randomUUID()
   let seq = 0,
+    mutationVersion = 0,
+    quickRunSeq = 0,
+    guestWrite = Promise.resolve(),
     last = -Infinity,
     closed = false,
     projects: Project[] = [],
@@ -521,6 +526,8 @@ export function engine(
     return snapshot()
   }
   async function clear() {
+    mutationVersion++
+    quickRunSeq++
     projects = []
     connections = {}
     last = 0
@@ -532,10 +539,9 @@ export function engine(
   }
   const cache = () =>
     storage.set(cacheKey, { session: auth.view().session, projects, connections, fetchedAt: Date.now() })
-  async function list() {
-    let rows: Project[]
+  async function fetchProjectsList(): Promise<Project[]> {
     try {
-      rows = (
+      return (
         await call<{ projects: Project[] }>('projects_list', {
           include_archived: true,
           include_trashed: true,
@@ -543,8 +549,20 @@ export function engine(
       ).projects
     } catch (e) {
       if (!(e instanceof Failure && e.status === 400)) throw e
-      rows = (await call<{ projects: Project[] }>('projects_list')).projects
+      return (await call<{ projects: Project[] }>('projects_list')).projects
     }
+  }
+  async function fetchConnectionsList() {
+    return call<{ connections: { project_id: string; connection_id: string }[] }>('connections_list').catch(
+      () => null,
+    )
+  }
+  async function applyProjects(
+    rows: Project[],
+    connData?: { connections: { project_id: string; connection_id: string }[] } | null,
+    expectedMutationVersion?: number,
+  ) {
+    if (expectedMutationVersion !== undefined && mutationVersion !== expectedMutationVersion) return false
     projects = rows.map((row) => ({
       ...row,
       keywords: projects.find((p) => p.id === row.id)?.keywords ?? '',
@@ -560,13 +578,22 @@ export function engine(
     }
     if (removed) await storage.set(linksKey, links)
     await reconcile()
-    if (!auth.view().canWrite) {
-      const data = await call<{ connections: { project_id: string; connection_id: string }[] }>(
-        'connections_list',
-      )
-      for (const item of data.connections) connections[item.project_id] = item.connection_id
+    if (expectedMutationVersion !== undefined && mutationVersion !== expectedMutationVersion) return false
+    if (connData?.connections) {
+      for (const item of connData.connections) {
+        if (projects.some((p) => p.id === item.project_id && !p.deleted_at)) {
+          connections[item.project_id] = item.connection_id
+        }
+      }
     }
+    if (expectedMutationVersion !== undefined && mutationVersion !== expectedMutationVersion) return false
     await cache()
+    return true
+  }
+  async function list() {
+    const rows = await fetchProjectsList()
+    const connData = !auth.view().canWrite ? await fetchConnectionsList() : null
+    await applyProjects(rows, connData)
   }
   function requireWrite() {
     if (!auth.view().canWrite) throw new Failure(403)
@@ -596,21 +623,38 @@ export function engine(
     }
   }
   async function detail(id: string, locale: Locale, snapshotSeq?: number): Promise<Detail> {
+    let remote: Remote
+    if (snapshotSeq) {
+      remote = await connected<Remote>(id, 'project_get')
+    } else {
+      try {
+        remote = await connected<Remote>(id, 'project_get', { include_latest_snapshot: true })
+      } catch (e) {
+        if (!(e instanceof Failure && e.status === 400)) throw e
+        remote = await connected<Remote>(id, 'project_get')
+      }
+    }
     const {
       project,
       latest_bom_snapshot,
+      latest_snapshot,
       requirement_impact_review: review,
-    } = await connected<Remote>(id, 'project_get')
-    const row = projects.find((p) => p.id === id)!
+    } = remote
+    const row = projects.find((p) => p.id === id)
+    if (!row) throw new Failure(404)
     const req = project.requirements,
       conditions = review?.changed_constraints
     const seq = snapshotSeq ?? latest_bom_snapshot?.snapshot_seq ?? row.latest_snapshot_seq ?? null
-    const history = seq
-      ? (
-          await connected<{ snapshots: Detail['history'] }>(id, 'project_get', { snapshot_seq: 'list' })
-        ).snapshots.map(({ snapshot_seq, created_at }) => ({ snapshot_seq, created_at }))
-      : []
-    const saved = seq ? await connected<Saved>(id, 'project_get', { snapshot_seq: seq }) : null
+    const inlineMatches =
+      !snapshotSeq &&
+      latest_snapshot &&
+      (latest_snapshot.snapshot?.snapshot_seq === undefined ||
+        latest_snapshot.snapshot.snapshot_seq === seq)
+    const saved = seq
+      ? inlineMatches
+        ? latest_snapshot
+        : await connected<Saved>(id, 'project_get', { snapshot_seq: seq })
+      : null
     const items = saved?.input?.items
     const materials = saved?.input?.pasted_bom ?? (items?.length ? bomCsv(items) : (req.materials ?? ''))
     const fields = {
@@ -633,10 +677,16 @@ export function engine(
       revision: project.record_revision,
       seq,
       fields,
-      history,
+      history: [],
       impact: [...impact.values()],
       ...(check ? { check } : {}),
     }
+  }
+  async function history(id: string): Promise<Detail['history']> {
+    const data = await connected<{ snapshots: Detail['history'] }>(id, 'project_get', {
+      snapshot_seq: 'list',
+    })
+    return data.snapshots.map(({ snapshot_seq, created_at }) => ({ snapshot_seq, created_at }))
   }
   async function calculate(
     draft: Draft,
@@ -675,25 +725,45 @@ export function engine(
       throw new Failure(409)
     return data
   }
+  function persistGuest(runSeq: number, ownedDraft: Draft) {
+    const next = guestWrite
+      .catch(() => {})
+      .then(async () => {
+        if (quickRunSeq !== runSeq || guest !== ownedDraft || auth.view().session) return
+        await storage.set(guestKey, structuredClone(ownedDraft))
+      })
+    guestWrite = next
+    return next
+  }
   async function quick(draft: Draft) {
     const publicMode = !auth.view().session
+    const runSeq = ++quickRunSeq
+    let ownedDraft: Draft | undefined
     if (publicMode) {
-      guest = { fields: draft.fields, locale: draft.locale, requestKey: draft.requestKey }
-      await storage.set(guestKey, guest)
+      ownedDraft = {
+        fields: structuredClone(draft.fields),
+        locale: draft.locale,
+        requestKey: draft.requestKey,
+      }
+      guest = ownedDraft
+      await persistGuest(runSeq, ownedDraft)
     }
     const result = summarize(await calculate(draft), draft.locale, publicMode)
-    if (guest && publicMode) {
-      guest.result = result
-      await storage.set(guestKey, guest)
+    if (publicMode && ownedDraft && quickRunSeq === runSeq && guest === ownedDraft && !auth.view().session) {
+      ownedDraft.result = result
+      await persistGuest(runSeq, ownedDraft)
     }
     return result
   }
   async function claim() {
     if (!guest) throw new Failure(400)
+    mutationVersion++
+    quickRunSeq++
     const draft = guest
     const id = (await calculate(draft, true)).saved_project!.project_id!
     await list()
     const project = await detail(id, draft.locale)
+    await guestWrite.catch(() => {})
     await storage.delete(guestKey)
     guest = undefined
     if (draft.fields.purpose && draft.fields.title && project.revision === 1) {
@@ -775,13 +845,19 @@ export function engine(
       }
     else sync = { kind: 'error' }
   }
-  async function flush() {
+  let flushInFlight: Promise<Snapshot> | undefined
+  async function runFlush() {
     if (!auth.view().canWrite || sync.kind === 'conflict') return snapshot()
-    const pending = queue.filter((m) => projects.some((p) => p.id === m.id && !p.deleted_at))
-    for (const m of pending) {
+    let wroteAny = false
+    while (true) {
+      const m = queue.find((entry) => projects.some((p) => p.id === entry.id && !p.deleted_at))
+      if (!m) break
+      wroteAny = true
       try {
+        mutationVersion++
         sync = { kind: 'syncing' }
         await write(m)
+        mutationVersion++
         queue = queue.filter((other) => other !== m)
         const baseline = afterWrite(m)
         for (const entry of queue) if (entry.id === m.id) Object.assign(entry, baseline)
@@ -796,8 +872,22 @@ export function engine(
       }
     }
     sync = { kind: 'idle' }
-    if (pending.length) await list()
+    if (wroteAny) await list()
     return snapshot()
+  }
+  function flush(): Promise<Snapshot> {
+    if (flushInFlight) {
+      return flushInFlight.then(() => {
+        const hasPending = queue.some((entry) => projects.some((p) => p.id === entry.id && !p.deleted_at))
+        if (sync.kind === 'idle' && hasPending) return flush()
+        return snapshot()
+      })
+    }
+    const promise = runFlush()
+    flushInFlight = promise
+    return promise.finally(() => {
+      if (flushInFlight === promise) flushInFlight = undefined
+    })
   }
   async function patch(m: Mutation) {
     requireWrite()
@@ -807,6 +897,7 @@ export function engine(
         throw new Failure(400)
       if (m.patch.materials !== undefined && (!m.patch.materials.trim() || m.patch.materials.length > 16000))
         throw new Failure(400)
+      mutationVersion++
       const projectQueue = queue.filter((entry) => entry.id === m.id)
       const tail = projectQueue.at(-1)
       const first = projectQueue[0]
@@ -830,6 +921,7 @@ export function engine(
   async function resolve(id: string, keep: boolean) {
     requireWrite()
     if (sync.kind !== 'conflict' || sync.id !== id) throw new Failure(409)
+    mutationVersion++
     if (keep) {
       const pending = queue.filter((m) => m.id === id)
       const cloud = await detail(id, pending[0].locale)
@@ -845,25 +937,65 @@ export function engine(
     sync = { kind: 'idle' }
     return flush()
   }
-  async function refresh(force = false, login = false) {
+  let refreshInFlight: { force: boolean; login: boolean; promise: Promise<Snapshot> } | undefined
+  async function runRefresh(force = false, login = false) {
     try {
       void checkForUpdate()
       await work().catch(() => {})
       if (!auth.view().session) await hydrateAuth()
       else await auth.retryPersist?.()
-      if (!auth.view().session || (!force && now() - last < 5000)) return snapshot()
-      await auth.identify()
-      await list()
+      const startSession = auth.view().session
+      const startMutationVersion = mutationVersion
+      if (!startSession || (!force && !login && now() - last < 5000)) return snapshot()
+      const [, rows, connData] = await Promise.all([
+        auth.identify(),
+        fetchProjectsList(),
+        fetchConnectionsList(),
+      ])
+      if (auth.view().session !== startSession || mutationVersion !== startMutationVersion) return snapshot()
+      const applied = await applyProjects(rows, connData, startMutationVersion)
+      if (!applied || auth.view().session !== startSession || mutationVersion !== startMutationVersion) {
+        return snapshot()
+      }
       last = now()
+      if (sync.kind !== 'conflict' && !queue.length && mutationVersion === startMutationVersion) {
+        sync = { kind: 'idle' }
+      }
+      notify()
       if (login && guest?.result && auth.view().canWrite) {
         openId = (await claim()).id
         if (sync.kind !== 'idle') return snapshot()
       }
-      return await flush()
+      return queue.length ? await flush() : snapshot()
     } catch (e) {
       fail(e)
       return snapshot()
     }
+  }
+  function refresh(force = false, login = false): Promise<Snapshot> {
+    if (refreshInFlight) {
+      const canCoalesce = (!force || refreshInFlight.force) && (!login || refreshInFlight.login)
+      if (canCoalesce) return refreshInFlight.promise
+      const nextForce = force || refreshInFlight.force
+      const nextLogin = login || refreshInFlight.login
+      const chained = refreshInFlight.promise.then(
+        () => runRefresh(nextForce, nextLogin),
+        () => runRefresh(nextForce, nextLogin),
+      )
+      const entry = { force: nextForce, login: nextLogin, promise: chained }
+      refreshInFlight = entry
+      chained.finally(() => {
+        if (refreshInFlight === entry) refreshInFlight = undefined
+      })
+      return chained
+    }
+    const promise = runRefresh(force, login)
+    const entry = { force, login, promise }
+    refreshInFlight = entry
+    promise.finally(() => {
+      if (refreshInFlight === entry) refreshInFlight = undefined
+    })
+    return promise
   }
   async function retryAuth() {
     if (!auth.view().session) {
@@ -877,6 +1009,7 @@ export function engine(
   }
   async function create(draft: Draft) {
     requireWrite()
+    mutationVersion++
     const { fields, requestKey, locale } = draft
     const { project_id: id, connection_id } = await call<{ project_id: string; connection_id: string }>(
       'project_create',
@@ -908,6 +1041,7 @@ export function engine(
   }
   async function archive(id: string, archived: boolean) {
     requireWrite()
+    mutationVersion++
     await connected(id, archived ? 'project_archive' : 'project_unarchive')
     return refresh(true)
   }
@@ -924,6 +1058,7 @@ export function engine(
   }
   async function renameProject({ id, title, previousTitle }: Requests['project.rename'][0]) {
     requireWrite()
+    mutationVersion++
     await connected(id, 'project_rename', { title, expected_title: previousTitle })
     await list()
     return snapshot()
@@ -935,6 +1070,7 @@ export function engine(
     const result = await call<{ deleted_at: string; purge_after: string }>('project_delete', {
       project_id: id,
     })
+    mutationVersion++
     delete connections[id]
     const row = projects.find((p) => p.id === id)
     if (row)
@@ -952,6 +1088,7 @@ export function engine(
   async function restore({ id, relinkWorkspaceId }: Requests['project.restore'][0]) {
     requireWrite()
     await call('project_restore', { project_id: id })
+    mutationVersion++
     delete connections[id]
     await list()
     await work().catch(() => {})
@@ -967,6 +1104,7 @@ export function engine(
     requireWrite()
     if (confirm !== true || typeof id !== 'string' || !send) throw new Failure(400)
     await auth.authorize((token) => send('/api/studio/trash/purge', { project_id: id, confirm }, token))
+    mutationVersion++
     await list()
     return snapshot()
   }
@@ -989,6 +1127,7 @@ export function engine(
       remainingCount = r.remaining_count
       if (!remainingCount || failedCount) break
     }
+    mutationVersion++
     await list()
     return { snapshot: snapshot(), purgedCount, failedCount, remainingCount }
   }
@@ -1420,6 +1559,7 @@ export function engine(
           (typeof preserved.quantity_multiplier === 'number' ? preserved.quantity_multiplier : null),
         materials: found.proposal.proposedMaterials,
       }
+      mutationVersion++
       await calculate({ fields, locale: v.locale, requestKey }, true, v.projectId, preserved)
       await list()
       const updatedDetail = await detail(v.projectId, v.locale)
@@ -1535,6 +1675,7 @@ export function engine(
     clear,
     patch,
     detail,
+    history,
     claim,
     quick,
     create,

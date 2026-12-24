@@ -3,14 +3,18 @@ import { authentication } from './auth.ts'
 import { createThingWeaveClient, mcp } from './http-client.ts'
 import { engine, injectProject } from './sync-engine.ts'
 const credential =
-  /\bBearer\s+\S+|(?:[?&]code|access_token|refresh_token|code_verifier)=[^&\s]+|\b(?:ya29\.|1\/\/)[\w.-]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+/i
+  /\bBearer\s+\S+|(?:[?&]code|access_token|refresh_token|code_verifier|handoff_secret|secret_hash)=[^&\s]+|\b(?:ya29\.|1\/\/)[\w.-]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+/i
 function hasCredential(value: unknown) {
   return credential.test(JSON.stringify(value) ?? '')
 }
 function sanitized<T>(value: T): T {
   return JSON.parse(
     JSON.stringify(value, (key, item) => {
-      if (/^(access_token|refresh_token|accessToken|refreshToken|code_verifier|authorization)$/i.test(key))
+      if (
+        /^(access_token|refresh_token|accessToken|refreshToken|code_verifier|authorization|handoff_secret|handoffSecret|secret_hash)$/i.test(
+          key,
+        )
+      )
         return undefined
       return typeof item === 'string' && credential.test(item) ? '[redacted]' : item
     }),
@@ -59,28 +63,39 @@ export default async function activate(api: Host) {
   api.storage.onDidChange?.(({ key }) => {
     void serial(() => studio.storageChanged(key)).catch(() => {})
   })
+  const runRpc = async <K extends keyof Requests>(
+    name: K,
+    input: Requests[K][0],
+    fn: (input: Requests[K][0]) => Promise<Requests[K][1]>,
+  ) => {
+    try {
+      if (name !== 'auth.completeManual' && hasCredential(input)) throw new Error()
+      return sanitized(await fn(input))
+    } catch (error) {
+      studio.fail(error)
+      if (name !== 'studio.snapshot') studio.notify()
+      throw new Error(
+        error instanceof Error &&
+          (error.message === 'pilot_capacity_limit' || error.message === 'proposal_stale')
+          ? error.message
+          : 'Studio request failed',
+      )
+    }
+  }
   const handle = <K extends keyof Requests>(
     name: K,
     fn: (input: Requests[K][0]) => Promise<Requests[K][1]>,
-  ) =>
-    api.panels.handle(name, (input) =>
-      serial(async () => {
-        try {
-          if (name !== 'auth.completeManual' && hasCredential(input)) throw new Error()
-          return sanitized(await fn(input))
-        } catch (error) {
-          studio.fail(error)
-          if (name !== 'studio.snapshot') studio.notify()
-          throw new Error(
-            error instanceof Error &&
-              (error.message === 'pilot_capacity_limit' || error.message === 'proposal_stale')
-              ? error.message
-              : 'Studio request failed',
-          )
-        }
-      }),
-    )
+  ) => api.panels.handle(name, (input) => serial(() => runRpc(name, input, fn)))
+  const handleRead = <K extends keyof Requests>(
+    name: K,
+    fn: (input: Requests[K][0]) => Promise<Requests[K][1]>,
+  ) => api.panels.handle(name, (input) => runRpc(name, input, fn))
   api.panels.handle('auth.begin', () => serial(() => auth.begin()))
+  handleRead('auth.pollNow', () => auth.pollNow())
+  handle('auth.cancelFlow', async () => {
+    auth.cancelFlow()
+    return studio.snapshot()
+  })
   handle('auth.signOut', async () => {
     try {
       await auth.logout()
@@ -93,22 +108,27 @@ export default async function activate(api: Host) {
   handle('auth.retry', studio.retryAuth)
   handle('update.dismiss', (v) => studio.dismissUpdate(v.version))
   handle('auth.completeManual', (v) => auth.complete(v.flowId, v.callbackUrl))
-  handle('studio.snapshot', async (v) => {
-    if (!auth.view().session) await studio.hydrateAuth()
-    else await auth.retryPersist()
-    void studio.checkForUpdate()
-    if (v?.refresh) await studio.refresh()
-    return studio.snapshot(true)
+  api.panels.handle('studio.snapshot', (v) => {
+    const task = () =>
+      runRpc('studio.snapshot', v, async (input) => {
+        if (!auth.view().session) await studio.hydrateAuth()
+        else await auth.retryPersist()
+        void studio.checkForUpdate()
+        if (input?.refresh) await studio.refresh()
+        return studio.snapshot(true)
+      })
+    return v?.refresh ? serial(task) : task()
   })
   handle('locale.set', (v) => studio.setLocale(v.locale))
   handle('projects.refresh', () => studio.refresh(true))
   handle('project.create', studio.create)
-  handle('project.get', (v) => studio.detail(v.id, v.locale, v.snapshot))
+  handleRead('project.get', (v) => studio.detail(v.id, v.locale, v.snapshot))
+  handleRead('project.history', (v) => studio.history(v.id))
   handle('project.patch', studio.patch)
   handle('project.estimateBom', studio.patch)
   handle('project.setArchived', (v) => studio.archive(v.id, v.archived))
   handle('project.resolveConflict', (v) => studio.resolve(v.id, v.keep))
-  handle('estimate.runQuick', studio.quick)
+  handleRead('estimate.runQuick', studio.quick)
   handle('estimate.claimDraft', studio.claim)
   handle('project.moveToTrash', studio.moveToTrash)
   handle('project.restore', studio.restore)
@@ -116,9 +136,9 @@ export default async function activate(api: Host) {
   handle('projects.emptyTrash', studio.emptyTrash)
   handle('project.rename', studio.rename)
   handle('workspace.createAndLink', studio.createAndLink)
-  handle('workspace.listTerminals', studio.listTerminals)
+  handleRead('workspace.listTerminals', studio.listTerminals)
   handle('agent.dispatch', studio.dispatch)
-  handle('bot.getState', studio.botGetState)
+  handleRead('bot.getState', studio.botGetState)
   handle('bot.stageProposal', studio.botStageProposal)
   handle('bot.confirmWriteback', studio.botConfirmWriteback)
   handle('bot.dismissProposal', studio.botDismissProposal)

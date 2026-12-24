@@ -9,7 +9,12 @@ export class Failure extends Error {
 export function createThingWeaveClient({
   testOptOut = false,
   transport = fetch,
-}: { testOptOut?: boolean; transport?: typeof fetch } = {}) {
+  timeouts = {},
+}: {
+  testOptOut?: boolean
+  transport?: typeof fetch
+  timeouts?: Partial<Record<'poll' | 'release' | 'default', number>>
+} = {}) {
   async function send<T>(
     path:
       | '/api/studio/trash/purge'
@@ -17,6 +22,8 @@ export function createThingWeaveClient({
       | '/api/plugin-release/orca'
       | '/oauth/register'
       | '/oauth/token'
+      | '/oauth/studio-handoff/start'
+      | '/oauth/studio-handoff/poll'
       | '/mcp/whoami'
       | '/mcp/public'
       | '/mcp',
@@ -24,47 +31,93 @@ export function createThingWeaveClient({
     access?: string,
     signal?: AbortSignal,
   ): Promise<T> {
+    const isHandoff = path.startsWith('/oauth/studio-handoff/')
     const headers = new Headers({ Accept: 'application/json, text/event-stream' })
-    if (path === '/mcp/whoami' || path === '/api/plugin-release/orca') headers.set('Accept', 'application/json')
-    if (path.startsWith('/api/studio/')) headers.set('X-ThingWeave-Studio', '1')
+    if (path === '/mcp/whoami' || path === '/api/plugin-release/orca' || isHandoff)
+      headers.set('Accept', 'application/json')
+    if (path.startsWith('/api/studio/') || isHandoff) headers.set('X-ThingWeave-Studio', '1')
     if (testOptOut) for (const name of ['X-ThingWeave-Test-Opt-Out', 'DNT', 'Sec-GPC']) headers.set(name, '1')
-    if (access && path !== '/mcp/public' && path !== '/api/plugin-release/orca')
+    if (access && path !== '/mcp/public' && path !== '/api/plugin-release/orca' && !isHandoff)
       headers.set('Authorization', 'Bearer ' + access)
     const form = body instanceof URLSearchParams
     if (body) headers.set('Content-Type', form ? 'application/x-www-form-urlencoded' : 'application/json')
     const controller = new AbortController()
-    const timeoutMs = path === '/api/plugin-release/orca' ? 4000 : 12000
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const timeoutMs =
+      path === '/api/plugin-release/orca'
+        ? (timeouts.release ?? 3000)
+        : path === '/oauth/studio-handoff/poll'
+          ? (timeouts.poll ?? 6000)
+          : (timeouts.default ?? 15000)
+    let rejectAbort!: () => void
+    const aborted = new Promise<never>((_, reject) => {
+      rejectAbort = () => reject(new Failure(503))
+    })
+    const onAbort = () => {
+      controller.abort()
+      rejectAbort()
+    }
+    const timer = setTimeout(onAbort, timeoutMs)
     timer.unref?.()
-    const onAbort = () => controller.abort()
     if (signal) {
-      if (signal.aborted) controller.abort()
+      if (signal.aborted) onAbort()
       else signal.addEventListener('abort', onAbort, { once: true })
     }
     let response: Response
+    let rawText: string
     try {
-      response = await transport(origin + path, {
+      const fetchPromise = transport(origin + path, {
         method: body ? 'POST' : 'GET',
         headers,
         body: form ? body : JSON.stringify(body),
         redirect: 'error',
         signal: controller.signal,
       })
+      fetchPromise.catch(() => {})
+      response = await Promise.race([fetchPromise, aborted])
+      const textPromise = response.text()
+      textPromise.catch(() => {})
+      rawText = await Promise.race([textPromise, aborted])
     } catch {
       throw new Failure(503)
     } finally {
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
     }
-    const data = await response.json().catch(() => null)
+    let data: Record<string, unknown> | null = null
+    try {
+      const parsed: unknown = JSON.parse(rawText)
+      data = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+    } catch {
+      data = null
+    }
     const errorCode =
-      response.status === 400 && data?.error === 'invalid_grant'
-        ? 'invalid_grant'
-        : response.status === 401 && data?.error === 'invalid_client'
-          ? 'invalid_client'
+      typeof data?.error === 'string'
+        ? data.error
+        : typeof data?.status === 'string'
+          ? data.status
           : undefined
-    if (!response.ok || !data) throw new Failure(response.ok ? 502 : response.status, errorCode)
-    return data
+    const safeErrorCode =
+      response.status === 400 && errorCode === 'invalid_grant'
+        ? 'invalid_grant'
+        : response.status === 401 && errorCode === 'invalid_client'
+          ? 'invalid_client'
+          : response.status === 403 && errorCode === 'studio_client_required'
+            ? 'studio_client_required'
+            : response.status === 403 && errorCode === 'invalid_handoff_secret'
+              ? 'invalid_handoff_secret'
+              : response.status === 404 && errorCode === 'expired'
+                ? 'expired'
+                : response.status === 409 && errorCode === 'handoff_exists'
+                  ? 'handoff_exists'
+                  : undefined
+    const statusOk =
+      path === '/oauth/studio-handoff/start'
+        ? response.status === 201
+        : path === '/oauth/register'
+          ? response.status === 200 || response.status === 201
+          : response.status === 200
+    if (!statusOk || !data) throw new Failure(response.ok ? 502 : response.status, safeErrorCode)
+    return data as T
   }
   return send
 }
