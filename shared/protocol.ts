@@ -1,9 +1,42 @@
+import type {
+  BomLineChange,
+  BotBridgeMode,
+  BotRunState,
+  BotTaskEnvelope,
+  ItemSopProgress,
+  ProposalStatus,
+  StagedBomProposal,
+} from './bot-loop-contract.ts'
+
+export const STUDIO_VERSION = '0.11.3'
+export const UPDATE_COMMAND = 'orca plugin update thingweave.thingweave'
+const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/
+export function compareSemver(a: string, b: string): -1 | 0 | 1 | null {
+  const ma = SEMVER_RE.exec(a)
+  const mb = SEMVER_RE.exec(b)
+  if (!ma || !mb) return null
+  for (let i = 1; i <= 3; i++) {
+    const na = Number(ma[i])
+    const nb = Number(mb[i])
+    if (!Number.isSafeInteger(na) || !Number.isSafeInteger(nb)) return null
+    if (na < nb) return -1
+    if (na > nb) return 1
+  }
+  return 0
+}
 export type Locale = 'zh' | 'en'
 export const agents = ['codex', 'claude', 'antigravity', 'gemini', 'cursor', 'grok'] as const
 export type AgentKind = (typeof agents)[number]
 export type TaskIntent = 'firmware_pins' | 'wiring_safety' | 'enclosure_fit' | 'custom'
 export type Task = { projectId: string; intent: TaskIntent; customNote?: string; locale: Locale }
-export type Dispatch = Task & { mode: 'launch' | 'terminal' | 'copy'; agent?: AgentKind; terminalId?: string }
+export type Dispatch = Task & {
+  mode: 'orca_bot' | 'launch' | 'terminal' | 'copy'
+  agent?: AgentKind
+  terminalId?: string
+  targetSessionId?: string
+  selectedLineKeys?: string[]
+  recoverTaskRunId?: string
+}
 export type GitRepo = { id: string; name: string; hostId: string | null }
 export type WorkspaceInfo = GitRepo & { branch: string | null; path: string }
 type Terminal = { id: string; title?: string }
@@ -120,7 +153,10 @@ export type Snapshot = {
     canWrite: boolean
     temporary: boolean
     session: string
+    reason?: 'keyring_unavailable' | 'keyring_read_failed' | 'session_expired'
+    persistPending?: boolean
   }
+  update?: { currentVersion: string; latestVersion: string; command: string }
   projects: Project[]
   workspaces: Workspace[]
   focusedWorkspaceId: string | null
@@ -137,6 +173,11 @@ export type Snapshot = {
   savedLocale?: Locale
   guest?: Draft
   openId?: string
+  botLoop?: {
+    activeProjectIds: string[]
+    pendingConfirmProjectIds: string[]
+    hasActiveWork: boolean
+  }
 }
 export type Requests = {
   'studio.snapshot': [{ refresh?: boolean; locale?: Locale }, Snapshot]
@@ -145,6 +186,8 @@ export type Requests = {
   'auth.begin': [undefined, { authorizeUrl: string; flowId: string }]
   'auth.completeManual': [{ flowId: string; callbackUrl: string }, boolean]
   'auth.signOut': [undefined, Snapshot]
+  'auth.retry': [Record<string, never> | undefined, Snapshot]
+  'update.dismiss': [{ version: string }, Snapshot]
   'project.create': [Draft, Detail]
   'project.get': [{ id: string; locale: Locale; snapshot?: number }, Detail]
   'project.patch': [Mutation, Snapshot]
@@ -171,7 +214,70 @@ export type Requests = {
   'workspace.listTerminals': [{ projectId: string }, { terminals: Terminal[] }]
   'agent.dispatch': [
     Dispatch,
-    { ok: boolean; mode: Dispatch['mode']; prompt: string; terminalId?: string; degradedReason?: string },
+    {
+      ok: boolean
+      mode: Dispatch['mode']
+      prompt: string
+      terminalId?: string
+      degradedReason?: string
+      taskRunId?: string
+      requestKey?: string
+      deduplicated?: boolean
+      bridgeMode?: BotBridgeMode
+      inboxPath?: string
+      envelope?: BotTaskEnvelope
+    },
+  ]
+  'bot.getState': [
+    { projectId: string; workspaceId?: string | null; targetSessionId?: string },
+    { runs: BotRunState[]; activeRun: BotRunState | null; hasActiveWork: boolean },
+  ]
+  'bot.stageProposal': [
+    {
+      taskRunId: string
+      projectId: string
+      workspaceId: string
+      targetSessionId: string
+      baseRecordRevision: number
+      baseSnapshotSeq: number | null
+      proposedMaterials: string
+      summary?: string
+      changes: BomLineChange[]
+      items?: ItemSopProgress[]
+      proposalId?: string
+    },
+    StagedBomProposal,
+  ]
+  'bot.confirmWriteback': [
+    {
+      proposalId: string
+      taskRunId?: string
+      projectId: string
+      workspaceId: string
+      targetSessionId: string
+      expectedMaterialsHash?: string
+      expectedBaseRevision?: number
+      expectedBaseSnapshotSeq?: number | null
+      locale: Locale
+      rebaseToLatest?: boolean
+    },
+    {
+      status: ProposalStatus
+      proposal: StagedBomProposal
+      snapshot?: Snapshot
+      detail?: Detail
+    },
+  ]
+  'bot.dismissProposal': [
+    {
+      proposalId: string
+      taskRunId?: string
+      projectId: string
+      workspaceId: string
+      targetSessionId: string
+      expectedMaterialsHash?: string
+    },
+    StagedBomProposal,
   ]
   'bom.syncToRepo': [
     { projectId: string; locale: Locale },
@@ -191,6 +297,7 @@ declare module 'orca' {
   }
 }
 export interface Host {
+  log?(message: string): void
   hooks?: {
     on(
       name: 'agent.launch.before',

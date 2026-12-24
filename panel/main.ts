@@ -15,9 +15,31 @@ import {
   type Mutation,
 } from '../shared/protocol.ts'
 import { currencyLabels, resolveLocale, translate, type Key } from '../shared/i18n.ts'
+import {
+  computeBomSnapshotHash,
+  type BotRunState,
+  type ItemSopProgress,
+  type StagedBomProposal,
+} from '../shared/bot-loop-contract.ts'
 import { COUNTRY_OPTIONS, countryCurrency, referenceUsd } from '../shared/localizer-runtime.ts'
 import { examples } from '../shared/examples.ts'
-import { frame, external, subscribe, edit, merge, debounce, infer, type Editor } from './binding.ts'
+import {
+  frame,
+  external,
+  subscribe,
+  edit,
+  merge,
+  debounce,
+  infer,
+  createAdaptivePoller,
+  type Editor,
+} from './binding.ts'
+import {
+  matchItemProgress,
+  renderItemSopProgress,
+  renderProposalBar,
+  renderProposalDiffBody,
+} from './sop-progress.ts'
 function panelLocale(snapshot?: Snapshot) {
   return resolveLocale({
     savedLocale: snapshot?.savedLocale,
@@ -36,6 +58,10 @@ const t = (key: Key, args?: Record<string, string | number>) => translate(locale
 const root = document.querySelector<HTMLElement>('#studio')!
 const rpc = frame.plugin.request.bind(frame.plugin)
 const editors = new Map<string, Editor>()
+const botRuns = new Map<string, BotRunState | null>()
+const botRunLists = new Map<string, BotRunState[]>()
+const botRecoveryPrompts = new Map<string, { prompt: string; intent: TaskIntent; degradedReason?: string }>()
+let confirmingProposal = false
 let state!: Snapshot,
   tab: 'all' | 'linked' | 'quick' = 'quick',
   active = '',
@@ -399,16 +425,18 @@ async function dispatch(p: Project) {
   note.maxLength = 1200
   const modes = select(
     [
+      ['orca_bot', t('dispatch.modeOrcaBot')],
       ['launch', t('dispatch.modeLaunch')],
       ['terminal', t('dispatch.modeTerminal')],
       ['copy', t('dispatch.modeCopy')],
     ],
-    workspace && state.capabilities.canLaunchAgent ? 'launch' : 'copy',
+    workspace ? 'orca_bot' : 'copy',
     'dispatch.targetLabel',
     () => run(render),
   )
-  modes.options[0].disabled = !workspace || !state.capabilities.canLaunchAgent
-  modes.options[1].disabled = !workspace || !state.capabilities.canSendTerminal
+  modes.options[0].disabled = !workspace
+  modes.options[1].disabled = !workspace || !state.capabilities.canLaunchAgent
+  modes.options[2].disabled = !workspace || !state.capabilities.canSendTerminal
   const agent = agentSelect()
   const terminals = select([], '', 'dispatch.terminalLabel', () => {})
   modal.append(
@@ -426,11 +454,13 @@ async function dispatch(p: Project) {
     const mode = modes.value as Dispatch['mode']
     const submit = button(
       t(
-        mode === 'launch'
-          ? 'dispatch.submitLaunch'
-          : mode === 'terminal'
-            ? 'dispatch.submitTerminal'
-            : 'dispatch.submitCopy',
+        mode === 'orca_bot'
+          ? 'dispatch.submitOrcaBot'
+          : mode === 'launch'
+            ? 'dispatch.submitLaunch'
+            : mode === 'terminal'
+              ? 'dispatch.submitTerminal'
+              : 'dispatch.submitCopy',
       ),
       async () => {
         if (intent.value === 'custom' && !note.value.trim()) {
@@ -449,13 +479,42 @@ async function dispatch(p: Project) {
             locale,
           })
           modal.close()
-          if (result.mode === 'copy')
+          if (result.mode === 'orca_bot') {
+            await refreshBotState(p.id)
+            poller.nudge()
+            if (result.deduplicated) notice(t('dispatch.orcaBotDedupToast'))
+            else if (
+              result.ok &&
+              (result.degradedReason === 'no_active_terminal' ||
+                result.degradedReason === 'target_session_unavailable')
+            ) {
+              if (result.taskRunId) {
+                botRecoveryPrompts.set(result.taskRunId, {
+                  prompt: result.prompt,
+                  intent: intent.value as TaskIntent,
+                  degradedReason: result.degradedReason,
+                })
+              }
+              openOrcaBotRecoveryModal({
+                projectId: p.id,
+                intent: intent.value as TaskIntent,
+                prompt: result.prompt,
+                taskRunId: result.taskRunId,
+                inboxPath: result.inboxPath,
+                degradedReason: result.degradedReason,
+              })
+            } else if (!result.ok) {
+              await copyText(result.prompt, 'dispatch.orcaBotStoppedToast')
+            } else {
+              notice(t('dispatch.orcaBotSentToast'))
+            }
+          } else if (result.mode === 'copy')
             await copyText(
               result.prompt,
               result.degradedReason ? 'dispatch.degradedCopiedToast' : 'dispatch.copiedToast',
             )
           else if (result.mode === 'launch') notice(t('dispatch.launchedToast', { agent: agent.value }))
-          else notice(t('dispatch.sentToast', { name: terminals.selectedOptions[0].text }))
+          else notice(t('dispatch.sentToast', { name: terminals.selectedOptions[0]?.text ?? result.terminalId ?? '' }))
         } finally {
           submit.disabled = false
         }
@@ -463,6 +522,7 @@ async function dispatch(p: Project) {
       'filled',
     )
     options.replaceChildren()
+    if (mode === 'orca_bot') options.append(label(t('dispatch.orcaBotNote'), 'muted'))
     if (mode === 'launch') options.append(field('ws.createAgentLabel', agent))
     if (mode === 'terminal') {
       const result = await rpc('workspace.listTerminals', { projectId: p.id }).catch(() => null)
@@ -1206,7 +1266,7 @@ async function estimate() {
     }
   }
 }
-function summary(r: Check, f: Fields) {
+function summary(r: Check, f: Fields, botRun?: BotRunState | null) {
   const currency = f.budget?.currency ?? countryCurrency(f.country)
   const box = group('summary')
   const issues = r.electrical.map((code) =>
@@ -1256,11 +1316,25 @@ function summary(r: Check, f: Fields) {
         box.append(group('sample', el('strong', '', t('guest.samplePreview')), label(t('guest.sample'))))
     }
   }
-  for (const line of r.lines) {
+  const pendingProposal =
+    botRun?.proposal && ['pending_confirm', 'conflict', 'failed'].includes(botRun.proposal.status)
+      ? botRun.proposal
+      : null
+  r.lines.forEach((line, index) => {
     const name = group('partName', label(line.name, 'name'))
-    if (line.sku && !line.name.includes(line.sku)) name.append(label(line.sku))
+    if (line.sku && !line.name.includes(line.sku)) name.append(label(line.sku, 'partSku'))
+    const sopItem = matchItemProgress(botRun?.items, line.name, line.sku, index)
+    const hasPendingChange = Boolean(
+      pendingProposal?.changes.some(
+        (c) =>
+          (sopItem && c.lineKey === sopItem.lineKey) ||
+          c.before?.name === line.name ||
+          c.after?.name === line.name ||
+          (line.sku && (c.before?.sku === line.sku || c.after?.sku === line.sku)),
+      ),
+    )
     const part = group(
-      'part',
+      hasPendingChange ? 'part partPendingChange' : 'part',
       name,
       label('×' + line.quantity),
       typeof line.price === 'number'
@@ -1270,10 +1344,18 @@ function summary(r: Check, f: Fields) {
             line.price === 'estimated' ? 'muted amount' : 'warn amount',
           ),
     )
+    if (hasPendingChange) name.append(label(t('proposal.pendingBadge'), 'badge'))
     if (line.advice) name.append(label(line.advice, 'warn'))
     else if (line.match) name.append(label(t('detail.match'), 'success'))
+    if (sopItem && botRun) {
+      name.append(
+        renderItemSopProgress(sopItem, locale, (item) => {
+          void retryBotItem(botRun, item)
+        }),
+      )
+    }
     box.append(part)
-  }
+  })
   return box
 }
 function calculator() {
@@ -1489,7 +1571,68 @@ function workbench(d: Editor) {
     'outline',
   )
   send.disabled = d.saving || d.dirtyFields.size > 0
+  const botRun = botRuns.get(detail.id) ?? null
+  const projectRuns = botRunLists.get(detail.id) ?? (botRun ? [botRun] : [])
   bom.append(heading, group('localTools', send, sync))
+  if (projectRuns.some((r) => r.status === 'pending' || r.status === 'running' || r.status === 'pending_confirm')) {
+    const fallbackRun = projectRuns.find(
+      (r) =>
+        (r.status === 'pending' || r.status === 'running') && r.bridgeStatus === 'inbox_only_fallback',
+    )
+    if (fallbackRun) {
+      const savedRecovery = botRecoveryPrompts.get(fallbackRun.taskRunId)
+      const fallbackInbox = fallbackRun.inboxPath ?? `.thingweave/bot-inbox/${fallbackRun.taskRunId}.json`
+      const fallbackPrompt =
+        savedRecovery?.prompt ??
+        (locale === 'zh'
+          ? `[ThingWeave Orca Bot Bridge] project=${fallbackRun.projectId} rev=${fallbackRun.recordRevision} run=${fallbackRun.taskRunId} session=${fallbackRun.targetSessionId} · 完整任务信封已写入 ${fallbackInbox}。请按逐项 SOP 处理并将进度与候选变更写入 .thingweave/bot-runs/${fallbackRun.taskRunId}.json；未经用户确认严禁自动修改 hardware/bom.csv 或调用 auto 落库。`
+          : `[ThingWeave Orca Bot Bridge] project=${fallbackRun.projectId} rev=${fallbackRun.recordRevision} run=${fallbackRun.taskRunId} session=${fallbackRun.targetSessionId} · Full task envelope written to ${fallbackInbox}. Process per-item SOP and write progress/proposals to .thingweave/bot-runs/${fallbackRun.taskRunId}.json; do NOT auto-edit hardware/bom.csv or auto-save until user confirms.`)
+      bom.append(
+        group(
+          'line bridgeNoticeRow',
+          label(t('sop.bridgeNotice'), 'bridgeNotice'),
+          button(
+            t('dispatch.orcaBotRecoverBtn'),
+            () =>
+              openOrcaBotRecoveryModal({
+                projectId: fallbackRun.projectId,
+                intent: savedRecovery?.intent ?? 'custom',
+                prompt: fallbackPrompt,
+                taskRunId: fallbackRun.taskRunId,
+                inboxPath: fallbackInbox,
+                degradedReason: savedRecovery?.degradedReason ?? 'no_active_terminal',
+              }),
+            'outline botRecoverBtn',
+          ),
+        ),
+      )
+    } else {
+      bom.append(label(t('sop.bridgeNotice'), 'bridgeNotice'))
+    }
+  }
+  const renderedProposalKeys = new Set<string>()
+  for (const runEntry of projectRuns) {
+    const proposal = runEntry.proposal
+    const renderKey = proposal ? `${runEntry.taskRunId}::${proposal.proposalId}` : ''
+    if (
+      !proposal ||
+      renderedProposalKeys.has(renderKey) ||
+      !['pending_confirm', 'conflict', 'failed', 'applying'].includes(proposal.status)
+    )
+      continue
+    renderedProposalKeys.add(renderKey)
+    bom.append(
+      renderProposalBar({
+        proposal,
+        locale,
+        busy: confirmingProposal,
+        baselineMaterials: detail.fields.materials,
+        onViewDiff: () => openProposalDiff(proposal, detail.fields.materials),
+        onConfirm: (rebase) => run(() => confirmProposalWriteback(proposal, rebase)),
+        onDismiss: () => run(() => dismissProposal(proposal)),
+      }),
+    )
+  }
   if (updatedId === detail.id) bom.classList.add('reflow')
   if (d.editing) {
     const hint = label(t('detail.unchecked'), 'warn unchecked')
@@ -1499,7 +1642,7 @@ function workbench(d: Editor) {
       textField(fields, 'materials', d),
       button(t('detail.save'), () => save(d, true), 'filled'),
     )
-  } else if (detail.check) bom.append(summary(detail.check, detail.fields))
+  } else if (detail.check) bom.append(summary(detail.check, detail.fields, botRun))
   else bom.append(fields.materials ? el('pre', '', fields.materials) : label(t('empty')))
   if (detail.seq) {
     bom.append(button(t('detail.storeCartsWeb'), () => projectWeb(detail.id, detail.seq), 'outline'))
@@ -1526,6 +1669,255 @@ function show(detail: Detail) {
   active = detail.id
   draw()
   root.scrollTop = 0
+  if (signed())
+    void refreshBotState(detail.id).then((activeWork) => {
+      if (activeWork) poller.nudge()
+    })
+}
+async function refreshBotState(projectId: string) {
+  if (!signed() || !projectId) return false
+  try {
+    const res = await rpc('bot.getState', { projectId })
+    if (res && typeof res === 'object' && 'activeRun' in res) {
+      const nextActive = res.activeRun ?? null
+      const nextRuns = Array.isArray(res.runs) ? res.runs : nextActive ? [nextActive] : []
+      const prevActive = botRuns.get(projectId) ?? null
+      const prevRuns = botRunLists.get(projectId) ?? []
+      const changed =
+        JSON.stringify(prevActive) !== JSON.stringify(nextActive) ||
+        JSON.stringify(prevRuns) !== JSON.stringify(nextRuns)
+      botRuns.set(projectId, nextActive)
+      botRunLists.set(projectId, nextRuns)
+      if (changed && active === projectId) draw()
+      return Boolean(res.hasActiveWork)
+    }
+  } catch {}
+  return false
+}
+function hasActiveBotWork() {
+  if (state?.botLoop?.hasActiveWork) return true
+  if (!active) return false
+  const runs = botRunLists.get(active)
+  if (runs?.length) {
+    return runs.some(
+      (r) => r.status === 'pending' || r.status === 'running' || r.proposal?.status === 'pending_confirm',
+    )
+  }
+  const runState = botRuns.get(active)
+  return Boolean(
+    runState &&
+      (runState.status === 'pending' ||
+        runState.status === 'running' ||
+        runState.proposal?.status === 'pending_confirm'),
+  )
+}
+function openOrcaBotRecoveryModal(args: {
+  projectId: string
+  intent: TaskIntent
+  prompt: string
+  taskRunId?: string
+  inboxPath?: string
+  degradedReason?: string
+}) {
+  const modal = popup(t('dispatch.orcaBotRecoveryTitle'))
+  modal.dataset.orcaBotRecovery = 'true'
+  const path = args.inboxPath ?? '.thingweave/bot-inbox/'
+  const descKey: Key =
+    args.degradedReason === 'target_session_unavailable'
+      ? 'dispatch.orcaBotTargetSessionDesc'
+      : 'dispatch.orcaBotNoTerminalDesc'
+  const briefField = el('textarea', 'wide')
+  briefField.readOnly = true
+  briefField.rows = 5
+  briefField.value = args.prompt
+  briefField.setAttribute('aria-label', t('dispatch.orcaBotCopyBriefBtn'))
+
+  const copyBtn = button(
+    t('dispatch.orcaBotCopyBriefBtn'),
+    async () => {
+      modal.close()
+      await copyText(args.prompt, 'dispatch.orcaBotBriefCopiedToast')
+    },
+    'outline botRecoveryCopyBtn',
+  )
+
+  const form = group('form', label(t(descKey, { path }), 'muted'), briefField)
+  if (state.capabilities.canLaunchAgent && args.taskRunId) {
+    const agent = agentSelect()
+    const launchBtn = button(
+      t('dispatch.orcaBotLaunchBridgeBtn'),
+      async () => {
+        launchBtn.disabled = true
+        try {
+          const recovered = await rpc('agent.dispatch', {
+            projectId: args.projectId,
+            mode: 'orca_bot',
+            intent: args.intent,
+            agent: agent.value as AgentKind,
+            recoverTaskRunId: args.taskRunId,
+            locale,
+          })
+          modal.close()
+          await refreshBotState(args.projectId)
+          poller.nudge()
+          if (recovered.ok) {
+            if (args.taskRunId) botRecoveryPrompts.delete(args.taskRunId)
+            notice(t('dispatch.orcaBotRecoveredLaunchToast', { agent: agent.value }))
+          } else {
+            await copyText(recovered.prompt || args.prompt, 'dispatch.orcaBotBriefCopiedToast')
+          }
+        } finally {
+          launchBtn.disabled = false
+        }
+      },
+      'filled botRecoveryLaunchBtn',
+    )
+    form.append(field('ws.createAgentLabel', agent), group('line', copyBtn, launchBtn))
+  } else {
+    form.append(group('line', copyBtn))
+  }
+  modal.append(form)
+}
+async function retryBotItem(botRun: BotRunState, item: ItemSopProgress) {
+  const result = await rpc('agent.dispatch', {
+    projectId: botRun.projectId,
+    mode: 'orca_bot',
+    intent: 'custom',
+    customNote: `Retry SOP item: ${item.partName}${item.sku ? ' [' + item.sku + ']' : ''}`,
+    selectedLineKeys: [item.lineKey],
+    targetSessionId: botRun.targetSessionId,
+    ...(botRun.terminalId ? { terminalId: botRun.terminalId } : {}),
+    locale,
+  })
+  await refreshBotState(botRun.projectId)
+  poller.nudge()
+  if (result.deduplicated) notice(t('dispatch.orcaBotDedupToast'))
+  else if (
+    result.ok &&
+    (result.degradedReason === 'no_active_terminal' ||
+      result.degradedReason === 'target_session_unavailable')
+  ) {
+    if (result.taskRunId) {
+      botRecoveryPrompts.set(result.taskRunId, {
+        prompt: result.prompt,
+        intent: 'custom',
+        degradedReason: result.degradedReason,
+      })
+    }
+    openOrcaBotRecoveryModal({
+      projectId: botRun.projectId,
+      intent: 'custom',
+      prompt: result.prompt,
+      taskRunId: result.taskRunId,
+      inboxPath: result.inboxPath,
+      degradedReason: result.degradedReason,
+    })
+  } else if (!result.ok) await copyText(result.prompt, 'dispatch.orcaBotStoppedToast')
+  else notice(t('dispatch.orcaBotSentToast'))
+}
+function openProposalDiff(proposal: StagedBomProposal, baselineMaterials?: string) {
+  const modal = popup(t('proposal.diffTitle'))
+  modal.append(
+    renderProposalDiffBody(proposal, locale, baselineMaterials),
+    group(
+      'line',
+      button(
+        t('proposal.dismissBtn'),
+        async () => {
+          modal.close()
+          await dismissProposal(proposal)
+        },
+        'outline',
+      ),
+      button(
+        t(
+          proposal.status === 'conflict'
+            ? 'proposal.retryLatestBtn'
+            : proposal.status === 'failed'
+              ? 'proposal.retryBtn'
+              : 'proposal.confirmBtn',
+        ),
+        async () => {
+          modal.close()
+          await confirmProposalWriteback(proposal, proposal.status === 'conflict')
+        },
+        'filled',
+      ),
+    ),
+  )
+}
+async function confirmProposalWriteback(proposal: StagedBomProposal, rebaseToLatest: boolean) {
+  if (confirmingProposal) return
+  confirmingProposal = true
+  draw()
+  try {
+    const expectedMaterialsHash =
+      proposal.proposedMaterialsHash ?? computeBomSnapshotHash(proposal.proposedMaterials)
+    const res = await rpc('bot.confirmWriteback', {
+      proposalId: proposal.proposalId,
+      taskRunId: proposal.taskRunId,
+      projectId: proposal.projectId,
+      workspaceId: proposal.workspaceId,
+      targetSessionId: proposal.targetSessionId,
+      expectedMaterialsHash,
+      expectedBaseRevision: proposal.baseRecordRevision,
+      expectedBaseSnapshotSeq: proposal.baseSnapshotSeq,
+      locale,
+      rebaseToLatest,
+    })
+    if (res.snapshot) apply(res.snapshot, false)
+    if (res.detail) {
+      const existing = editors.get(res.detail.id)
+      if (existing) merge(existing, res.detail)
+      else editors.set(res.detail.id, edit(res.detail))
+      updatedId = res.detail.id
+    }
+    await refreshBotState(proposal.projectId)
+    if (res.status === 'applied') notice(t('proposal.appliedToast'))
+  } catch (error) {
+    await refreshBotState(proposal.projectId)
+    if (
+      String(error).includes('proposal_stale') ||
+      String(error).includes('409') ||
+      String(error).includes('404')
+    ) {
+      notice(t('proposal.staleToast'))
+    } else {
+      throw error
+    }
+  } finally {
+    confirmingProposal = false
+    draw()
+    poller.nudge()
+  }
+}
+async function dismissProposal(proposal: StagedBomProposal) {
+  const expectedMaterialsHash =
+    proposal.proposedMaterialsHash ?? computeBomSnapshotHash(proposal.proposedMaterials)
+  try {
+    await rpc('bot.dismissProposal', {
+      proposalId: proposal.proposalId,
+      taskRunId: proposal.taskRunId,
+      projectId: proposal.projectId,
+      workspaceId: proposal.workspaceId,
+      targetSessionId: proposal.targetSessionId,
+      expectedMaterialsHash,
+    })
+    await refreshBotState(proposal.projectId)
+    notice(t('proposal.dismissedToast'))
+  } catch (error) {
+    await refreshBotState(proposal.projectId)
+    if (
+      String(error).includes('proposal_stale') ||
+      String(error).includes('409') ||
+      String(error).includes('404')
+    ) {
+      notice(t('proposal.staleToast'))
+    } else {
+      throw error
+    }
+  }
+  poller.nudge()
 }
 let openRun = 0
 let suggestedId = '',
@@ -1591,6 +1983,9 @@ function apply(next: Snapshot, render = true) {
     busy = false
     for (const d of editors.values()) clearTimeout(d.timer)
     editors.clear()
+    botRuns.clear()
+    botRunLists.clear()
+    botRecoveryPrompts.clear()
     toast?.remove()
     suggestedId = updatedId = ''
     active = ''
@@ -1636,23 +2031,97 @@ async function pull(force: boolean) {
     const before = d.base
     const lang = locale
     const row = state.projects.find((p) => p.id === active)
-    if (
+    const unchanged =
       force &&
       row &&
       row.latest_snapshot_seq === before.seq &&
       row.record_revision === before.revision &&
       row.title === before.fields.title
-    )
-      return
-    const cloud = await rpc('project.get', { id: d.base.id, locale })
-    if (!d.saving && d === current() && before === d.base && lang === locale) {
-      if ((cloud.seq ?? 0) > (before.seq ?? 0)) updatedId = d.base.id
-      for (const k of d.dirtyFields)
-        if (JSON.stringify(d.fields[k]) === JSON.stringify(cloud.fields[k])) d.dirtyFields.delete(k)
-      merge(d, cloud)
-      draw()
+    if (!unchanged) {
+      const cloud = await rpc('project.get', { id: d.base.id, locale })
+      if (!d.saving && d === current() && before === d.base && lang === locale) {
+        if ((cloud.seq ?? 0) > (before.seq ?? 0)) updatedId = d.base.id
+        for (const k of d.dirtyFields)
+          if (JSON.stringify(d.fields[k]) === JSON.stringify(cloud.fields[k])) d.dirtyFields.delete(k)
+        merge(d, cloud)
+        draw()
+      }
     }
   }
+  if (active && signed()) await refreshBotState(active)
+}
+function updateBar() {
+  const u = state.update!
+  return group(
+    'updateBar',
+    group(
+      'updateInfo',
+      el('strong', 'updateTitle', t('update.available', { latest: u.latestVersion, current: u.currentVersion })),
+      label(t('update.hint'), 'muted updateHint'),
+    ),
+    group(
+      'updateActions',
+      button(
+        t('update.copyBtn'),
+        () => copyText(u.command, 'update.copiedToast'),
+        'filled updateCopyBtn',
+      ),
+      button(
+        t('update.dismiss'),
+        async () => {
+          apply(await rpc('update.dismiss', { version: u.latestVersion }))
+        },
+        'outline updateDismissBtn',
+      ),
+    ),
+  )
+}
+function authBanner() {
+  if (signed()) {
+    if (state.auth.persistPending) {
+      return group(
+        'authBanner warn',
+        label(t('auth.persistPending'), 'bannerText'),
+        group(
+          'bannerActions',
+          button(
+            t('auth.retryReadBtn'),
+            async () => {
+              apply(await rpc('auth.retry', undefined))
+            },
+            'outline authRetryBtn',
+          ),
+        ),
+      )
+    }
+    if (state.auth.temporary) return el('p', 'notice', t('auth.keyringUnavailable'))
+    return null
+  }
+  if (state.auth.reason === 'keyring_read_failed' || state.auth.reason === 'keyring_unavailable') {
+    return group(
+      'authBanner warn',
+      label(t('auth.keyringReadFailed'), 'bannerText'),
+      group(
+        'bannerActions',
+        button(
+          t('auth.retryReadBtn'),
+          async () => {
+            apply(await rpc('auth.retry', undefined))
+          },
+          'outline authRetryBtn',
+        ),
+        button(t('auth.signInAgainBtn'), signIn, 'filled authSignInBtn'),
+      ),
+    )
+  }
+  if (state.auth.status === 'expired' || state.auth.reason === 'session_expired') {
+    return group(
+      'authBanner warn',
+      label(t('auth.expiredNotice'), 'bannerText'),
+      group('bannerActions', button(t('auth.signInAgainBtn'), signIn, 'filled authSignInBtn')),
+    )
+  }
+  return null
 }
 function draw() {
   if (!state) {
@@ -1693,8 +2162,10 @@ function draw() {
         ? calculator()
         : list()
   root.replaceChildren(head)
+  if (state.update) root.append(updateBar())
   if (flow) root.append(loginBar())
-  if (signed() && state.auth.temporary) root.append(el('p', 'notice', t('auth.keyringUnavailable')))
+  const banner = authBanner()
+  if (banner) root.append(banner)
   if (problem) root.append(el('p', 'notice warn', t('error')))
   root.append(page)
   if (restore?.key && !document.querySelector('dialog[open]')) {
@@ -1727,10 +2198,32 @@ document.addEventListener('keydown', (e) => {
     run(() => save(current()!))
   }
 })
-setInterval(() => {
-  const d = current()
-  if (!document.hidden && d && signed() && idle(d)) run(() => pull(true))
-}, 15000)
+let lastCloudPull = Date.now()
+let pollInFlight = false
+const poller = createAdaptivePoller({
+  activeMs: 3000,
+  idleMs: 15000,
+  isActive: hasActiveBotWork,
+  tick: () => {
+    const d = current()
+    if (pollInFlight || document.hidden || !d || !signed()) return
+    pollInFlight = true
+    run(async () => {
+      try {
+        const now = Date.now()
+        if (idle(d) && now - lastCloudPull >= 15000) {
+          lastCloudPull = now
+          await pull(true)
+        } else if (active) {
+          await refreshBotState(active)
+        }
+      } finally {
+        pollInFlight = false
+      }
+    })
+  },
+})
+poller.start()
 root.replaceChildren(...Array.from({ length: 5 }, () => group('skeleton')))
 subscribe(
   () => state,

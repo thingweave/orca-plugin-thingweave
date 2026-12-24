@@ -1,4 +1,4 @@
-# Embedded Python SHA-256: 58024ca700e00230d11e8edd6a9aa8fa2b1da1f901bb21965ca253525ebb4bb8
+# Embedded Python SHA-256: 2a0646c6baafb6c469474da4e9be510d8a6895ecb9b155a2f916c02c3cd3c0ee
 name: Verify plugin
 
 on:
@@ -200,12 +200,15 @@ jobs:
               "panel/binding.ts",
               "panel/index.html",
               "panel/main.ts",
+              "panel/sop-progress.ts",
+              "shared/bot-loop-contract.ts",
               "shared/examples.ts",
               "shared/i18n.ts",
               "shared/localizer-runtime.ts",
               "shared/protocol.ts",
               "shared/studio.css",
               "worker/auth.ts",
+              "worker/bot-loop-store.ts",
               "worker/estimate.ts",
               "worker/http-client.ts",
               "worker/main.ts",

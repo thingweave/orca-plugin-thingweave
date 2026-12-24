@@ -2,6 +2,9 @@ import {
   blank,
   afterWrite,
   agents,
+  compareSemver,
+  STUDIO_VERSION,
+  UPDATE_COMMAND,
   type AgentKind,
   type Binding,
   type Dispatch,
@@ -22,7 +25,10 @@ import {
 } from '../shared/protocol.ts'
 import { Failure, type mcp, type Send } from './http-client.ts'
 import {
+  botBridgeBrief,
   bomCsv,
+  buildBotEnvelope,
+  buildInitialItemSopProgress,
   taskBrief,
   type Part,
   input,
@@ -31,6 +37,14 @@ import {
   type ImpactPart,
   type Result,
 } from './estimate.ts'
+import { createBotLoopStore } from './bot-loop-store.ts'
+import {
+  computeBomSnapshotHash,
+  sameScope,
+  type BotRunFileUpdate,
+  type BotRunState,
+  type BotScope,
+} from '../shared/bot-loop-contract.ts'
 import type { authentication } from './auth.ts'
 import { lstat, mkdir, readFile, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative } from 'node:path'
@@ -83,6 +97,48 @@ async function workspaceFile(
   return true
 }
 
+const botFileNameRe = /^[a-zA-Z0-9._-]{1,120}\.json$/
+async function workspaceBotFile(
+  ws: WorkspaceInfo | undefined,
+  subdir: 'bot-inbox' | 'bot-runs',
+  fileName: string,
+  action: { write: string } | { read: true },
+): Promise<boolean | string | null> {
+  if (!ws || !local(ws) || ws.path.split(/[\\/]/).includes('..') || !botFileNameRe.test(fileName))
+    return 'read' in action ? null : false
+  if (!(await lstat(ws.path)).isDirectory()) return 'read' in action ? null : false
+  const root = await realpath(ws.path)
+  const baseDir = join(root, '.thingweave')
+  const dir = join(baseDir, subdir)
+  const file = join(dir, fileName)
+  const rel = relative(root, file)
+  if (isAbsolute(rel) || rel.startsWith('..')) return 'read' in action ? null : false
+  if ('read' in action) {
+    const baseEntry = await stat(baseDir)
+    if (!baseEntry?.isDirectory() || (await realpath(baseDir)) !== baseDir) return null
+    const dirEntry = await stat(dir)
+    if (!dirEntry?.isDirectory() || (await realpath(dir)) !== dir) return null
+    const entry = await stat(file)
+    if (!entry?.isFile()) return null
+    return readFile(file, 'utf8')
+  }
+  if (!(await stat(baseDir))) await mkdir(baseDir)
+  if (!(await stat(baseDir))?.isDirectory() || (await realpath(baseDir)) !== baseDir) return false
+  if (!(await stat(dir))) await mkdir(dir)
+  if (!(await stat(dir))?.isDirectory() || (await realpath(dir)) !== dir) return false
+  const entry = await stat(file)
+  if (entry && !entry.isFile()) return false
+  const temp = join(dir, '.' + crypto.randomUUID())
+  await writeFile(temp, action.write, { flag: 'wx', mode: 0o600 })
+  try {
+    if ((await realpath(dir)) !== dir) return false
+    await rename(temp, file)
+  } finally {
+    await unlink(temp).catch(() => {})
+  }
+  return true
+}
+
 export function injectProject(bindings: Map<string, Binding>, event: LaunchEvent) {
   const bound = event.workspaceId && bindings.get(event.workspaceId)
   if (!bound) return event
@@ -95,7 +151,29 @@ const cacheKey = 'studio.cache.projects.v1',
   queueKey = 'studio.syncQueue.v1',
   linksKey = 'studio.workspaceLinks.v1',
   localeKey = 'studio.locale.v1',
-  guestKey = 'studio.guestDraft.v1'
+  guestKey = 'studio.guestDraft.v1',
+  updateKey = 'studio.updateCheck.v1'
+const updateTtlMs = 6 * 60 * 60 * 1000
+const updateRetryBackoffMs = 5 * 60 * 1000
+type UpdateCheckState = { checkedAt: number; latestVersion: string | null; dismissedVersion?: string }
+function parseUpdateState(raw: unknown): UpdateCheckState | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.checkedAt !== 'number' || !Number.isFinite(rec.checkedAt)) return undefined
+  const latestVersion =
+    typeof rec.latestVersion === 'string' && compareSemver(rec.latestVersion, '0.0.0') !== null
+      ? rec.latestVersion
+      : null
+  const dismissedVersion =
+    typeof rec.dismissedVersion === 'string' && rec.dismissedVersion.length > 0
+      ? rec.dismissedVersion
+      : undefined
+  return {
+    checkedAt: rec.checkedAt,
+    latestVersion,
+    ...(dismissedVersion ? { dismissedVersion } : {}),
+  }
+}
 type Remote = {
   project: {
     title: string
@@ -119,8 +197,30 @@ type Remote = {
 type Pending = Mutation & { rejected?: boolean }
 type Cache = { session: string; projects: Project[]; connections: Record<string, string> }
 type Saved = {
-  input?: { pasted_bom?: string; items?: Part[]; enclosure_constraints?: Record<string, unknown> }
+  input?: Record<string, unknown> & {
+    pasted_bom?: string
+    items?: Part[]
+    enclosure_constraints?: Record<string, unknown>
+  }
   result?: Result
+}
+const strippedSavedInputKeys = new Set([
+  'pasted_bom',
+  'items',
+  'project_id',
+  'save_mode',
+  'request_key',
+  'target_project_id',
+  'connection_id',
+])
+function preservedSnapshotInput(savedInput?: Saved['input']): Record<string, unknown> {
+  if (!savedInput || typeof savedInput !== 'object') return {}
+  const preserved: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(savedInput)) {
+    if (strippedSavedInputKeys.has(key) || value === undefined) continue
+    preserved[key] = structuredClone(value)
+  }
+  return preserved
 }
 function partsText(items?: { name: string; quantity?: number }[]) {
   if (!items?.length) return undefined
@@ -145,29 +245,111 @@ export function engine(
   auth: ReturnType<typeof authentication>,
   call: ReturnType<typeof mcp>,
   send?: Send,
+  now = Date.now,
 ) {
   const runId = crypto.randomUUID()
   let seq = 0,
-    last = 0,
+    last = -Infinity,
+    closed = false,
     projects: Project[] = [],
     workspaces: Workspace[] = [],
     queue: Pending[] = [],
     sync: Sync = { kind: 'idle' },
     savedLocale: Locale | undefined,
     guest: Draft | undefined,
-    openId: string | undefined
+    openId: string | undefined,
+    updateState: UpdateCheckState | undefined,
+    updateInFlight: Promise<void> | undefined,
+    lastUpdateFailureAt = 0
+  const updateAbort = new AbortController()
   let links: Record<string, string> = {},
     connections: Record<string, string> = {}
   const storage = api.storage
+  const botStore = createBotLoopStore(storage)
+  function visibleUpdate(): Snapshot['update'] {
+    const latest = updateState?.latestVersion
+    if (!latest) return undefined
+    if (compareSemver(latest, STUDIO_VERSION) !== 1) return undefined
+    if (updateState?.dismissedVersion === latest) return undefined
+    return { currentVersion: STUDIO_VERSION, latestVersion: latest, command: UPDATE_COMMAND }
+  }
   function notify() {
-    api.panels.post('studio.updated', { runId, seq: ++seq, resync: true })
+    api.panels?.post?.('studio.updated', { runId, seq: ++seq, resync: true })
+  }
+  function close() {
+    closed = true
+    updateAbort.abort()
+  }
+  function checkForUpdate(force = false): Promise<void> {
+    if (!send || closed) return Promise.resolve()
+    if (updateInFlight) return updateInFlight
+    if (!force) {
+      if (updateState && now() - updateState.checkedAt < updateTtlMs) return Promise.resolve()
+      if (lastUpdateFailureAt && now() - lastUpdateFailureAt < updateRetryBackoffMs) return Promise.resolve()
+    }
+    const before = visibleUpdate()
+    updateInFlight = (async () => {
+      try {
+        const res = await send<{ catalog_version?: unknown }>(
+          '/api/plugin-release/orca',
+          undefined,
+          undefined,
+          updateAbort.signal,
+        )
+        if (closed) return
+        const latestVersion =
+          typeof res?.catalog_version === 'string' && compareSemver(res.catalog_version, '0.0.0') !== null
+            ? res.catalog_version
+            : null
+        const next: UpdateCheckState = {
+          checkedAt: now(),
+          latestVersion,
+          ...(updateState?.dismissedVersion ? { dismissedVersion: updateState.dismissedVersion } : {}),
+        }
+        updateState = next
+        lastUpdateFailureAt = 0
+        await Promise.resolve(storage.set(updateKey, next)).catch(() => {})
+        if (JSON.stringify(before) !== JSON.stringify(visibleUpdate())) notify()
+      } catch {
+        lastUpdateFailureAt = now()
+      } finally {
+        updateInFlight = undefined
+      }
+    })()
+    return updateInFlight
+  }
+  async function dismissUpdate(version: string) {
+    if (typeof version !== 'string' || !version.trim()) return snapshot()
+    const next: UpdateCheckState = {
+      checkedAt: updateState?.checkedAt ?? now(),
+      latestVersion: updateState?.latestVersion ?? null,
+      dismissedVersion: version.trim(),
+    }
+    updateState = next
+    await Promise.resolve(storage.set(updateKey, next)).catch(() => {})
+    notify()
+    return snapshot()
+  }
+  async function hydrateAuth() {
+    const recovered = await auth.hydrateIfNeeded?.()
+    if (recovered) {
+      const cached = (await storage.get(cacheKey)) as Cache | null
+      if (cached && cached.session === auth.view().session) {
+        projects = cached.projects
+        connections = cached.connections
+      }
+      await reconcile()
+    }
+    return Boolean(recovered)
   }
   function snapshot(consume = false): Snapshot {
     const user = auth.view()
+    const update = visibleUpdate()
     const value = {
       runId,
       seq: ++seq,
       auth: user,
+      ...(update ? { update } : {}),
       sync,
       workspaces,
       gitProjects,
@@ -185,6 +367,7 @@ export function engine(
       guest,
       savedLocale,
       openId,
+      botLoop: botStore.summary(),
       projects: user.session
         ? projects.map((p) => ({ ...p, workspace: links[p.id], pending: queue.some((m) => m.id === p.id) }))
         : [],
@@ -297,6 +480,7 @@ export function engine(
     links = ((await storage.get(linksKey)) as typeof links) ?? {}
     queue = ((await storage.get(queueKey)) as Pending[]) ?? []
     guest = ((await storage.get(guestKey)) as Draft) ?? undefined
+    updateState = parseUpdateState(await storage.get(updateKey))
     for (const key of ['thingweave.studio.localize.v1', 'thingweave.studio.state.v1']) {
       const old = (await storage.get(key)) as {
         locale?: unknown
@@ -325,6 +509,7 @@ export function engine(
       }
       await storage.delete(key)
     }
+    await botStore.init()
     await work().catch(() => {})
     await reconcile()
   }
@@ -341,6 +526,7 @@ export function engine(
     last = 0
     sync = { kind: 'idle' }
     openId = undefined
+    await botStore.clearAll()
     await reconcile()
     await storage.delete(cacheKey)
   }
@@ -452,13 +638,31 @@ export function engine(
       ...(check ? { check } : {}),
     }
   }
-  async function calculate(draft: Draft, save = false, id?: string) {
+  async function calculate(
+    draft: Draft,
+    save = false,
+    id?: string,
+    preservedInput?: Record<string, unknown>,
+  ) {
     const guest = !auth.view().session
     if (save) requireWrite()
+    const computed = input(draft.fields, draft.locale)
+    const merged: Record<string, unknown> = { ...(preservedInput ?? {}) }
+    for (const [key, value] of Object.entries(computed)) {
+      if (value !== undefined) merged[key] = value
+    }
+    if (
+      preservedInput &&
+      typeof preservedInput.require_complete_device === 'boolean' &&
+      preservedInput.require_complete_device &&
+      !draft.fields.solderless
+    ) {
+      merged.require_complete_device = true
+    }
     const data = await call<Result>(
       'localize_hardware_bom',
       {
-        ...input(draft.fields, draft.locale),
+        ...merged,
         save_mode: save ? 'auto' : 'none',
         ...(save ? { request_key: draft.requestKey, target_project_id: id } : {}),
       },
@@ -564,7 +768,7 @@ export function engine(
   function fail(e: unknown, id?: string) {
     if (e instanceof Failure && e.message === 'connection_revoked_rebind_blocked') sync = { kind: 'revoked' }
     else if (id && e instanceof Failure && e.status === 409) sync = { kind: 'conflict', id }
-    else if (e instanceof Failure && e.status >= 500)
+    else if (e instanceof Failure && (e.status === 429 || e.status >= 500))
       sync = {
         kind: 'offline',
         pendingCount: queue.filter((m) => projects.some((p) => p.id === m.id)).length,
@@ -643,11 +847,14 @@ export function engine(
   }
   async function refresh(force = false, login = false) {
     try {
+      void checkForUpdate()
       await work().catch(() => {})
-      if (!auth.view().session || (!force && Date.now() - last < 5000)) return snapshot()
-      last = Date.now()
+      if (!auth.view().session) await hydrateAuth()
+      else await auth.retryPersist?.()
+      if (!auth.view().session || (!force && now() - last < 5000)) return snapshot()
       await auth.identify()
       await list()
+      last = now()
       if (login && guest?.result && auth.view().canWrite) {
         openId = (await claim()).id
         if (sync.kind !== 'idle') return snapshot()
@@ -657,6 +864,16 @@ export function engine(
       fail(e)
       return snapshot()
     }
+  }
+  async function retryAuth() {
+    if (!auth.view().session) {
+      const recovered = await hydrateAuth()
+      if (recovered) return await refresh(true)
+      notify()
+      return snapshot()
+    }
+    await auth.retryPersist?.()
+    return await refresh(true)
   }
   async function create(draft: Draft) {
     requireWrite()
@@ -830,6 +1047,195 @@ export function engine(
       host = api.host
     const fallback = { ok: true, mode: 'copy' as const, prompt }
     if (v.mode === 'copy') return fallback
+    if (v.mode === 'orca_bot') {
+      const confirmOnlyPrompt = taskBrief(d, v, false, true)
+      if (!workspaceId || bindings.get(workspaceId)?.projectId !== v.projectId) {
+        return {
+          ok: false,
+          mode: 'orca_bot',
+          prompt: confirmOnlyPrompt,
+          degradedReason: 'no_workspace',
+          bridgeMode: 'terminal_workspace_bridge',
+        }
+      }
+      if (v.recoverTaskRunId) {
+        const found = botStore.findRunById(v.recoverTaskRunId)
+        if (!found || found.run.projectId !== v.projectId || found.run.workspaceId !== workspaceId) {
+          return {
+            ok: false,
+            mode: 'orca_bot',
+            prompt: confirmOnlyPrompt,
+            degradedReason: 'run_not_found',
+            bridgeMode: 'terminal_workspace_bridge',
+          }
+        }
+        const inboxPath = found.run.inboxPath ?? `.thingweave/bot-inbox/${found.run.taskRunId}.json`
+        const bridgePrompt = botBridgeBrief(found.run, inboxPath, v.locale, false)
+        const agent = v.agent ?? preferredAgent
+        if (!agents.includes(agent) || !host.has('agent.launch')) {
+          return {
+            ok: false,
+            mode: 'orca_bot',
+            prompt: bridgePrompt,
+            taskRunId: found.run.taskRunId,
+            requestKey: found.run.requestKey,
+            degradedReason: 'launch_unavailable',
+            bridgeMode: 'terminal_workspace_bridge',
+            inboxPath,
+          }
+        }
+        try {
+          const launched = await host.call('agent.launch', { workspaceId, agent, prompt: bridgePrompt })
+          await remember(agent)
+          if (host.has('workspace.open')) await host.call('workspace.open', { workspaceId }).catch(() => {})
+          if (host.has('terminal.focus'))
+            await host.call('terminal.focus', { terminalId: launched.terminalId }).catch(() => {})
+          const updatedRun: BotRunState = {
+            ...found.run,
+            bridgeStatus: 'sent_to_terminal',
+            terminalId: launched.terminalId,
+            updatedAt: new Date().toISOString(),
+          }
+          await botStore.upsertRun(updatedRun)
+          notify()
+          return {
+            ok: true,
+            mode: 'orca_bot',
+            prompt: bridgePrompt,
+            terminalId: launched.terminalId,
+            taskRunId: updatedRun.taskRunId,
+            requestKey: updatedRun.requestKey,
+            deduplicated: false,
+            bridgeMode: 'terminal_workspace_bridge',
+            inboxPath,
+          }
+        } catch {
+          return {
+            ok: false,
+            mode: 'orca_bot',
+            prompt: bridgePrompt,
+            taskRunId: found.run.taskRunId,
+            requestKey: found.run.requestKey,
+            degradedReason: 'launch_unavailable',
+            bridgeMode: 'terminal_workspace_bridge',
+            inboxPath,
+          }
+        }
+      }
+      const { terminals } = await listTerminals(v)
+      const explicitTerminalId =
+        v.terminalId?.trim() ||
+        (v.targetSessionId && !v.targetSessionId.startsWith('workspace:') ? v.targetSessionId.trim() : '')
+      const hasExplicitSession = Boolean(explicitTerminalId || v.targetSessionId?.trim())
+      const preferredTerminal = hasExplicitSession
+        ? explicitTerminalId
+          ? terminals.find((t) => t.id === explicitTerminalId)
+          : undefined
+        : terminals.find((t) => /orca|bot|codex|claude|gemini|agent/i.test(t.title ?? '')) ?? terminals[0]
+      const targetSessionId =
+        v.targetSessionId?.trim() || explicitTerminalId || preferredTerminal?.id || `workspace:${workspaceId}`
+      const scope: BotScope = { workspaceId, projectId: v.projectId, targetSessionId }
+      const envelope = buildBotEnvelope({
+        detail: d,
+        task: v,
+        workspaceId,
+        targetSessionId,
+        selectedLineKeys: v.selectedLineKeys,
+      })
+      const existing = botStore.findActiveByRequestKey(scope, envelope.requestKey)
+      if (existing) {
+        const inboxPath = existing.inboxPath ?? `.thingweave/bot-inbox/${existing.taskRunId}.json`
+        return {
+          ok: true,
+          mode: 'orca_bot',
+          prompt: botBridgeBrief(envelope, inboxPath, v.locale, false),
+          terminalId: existing.terminalId,
+          taskRunId: existing.taskRunId,
+          requestKey: existing.requestKey,
+          deduplicated: true,
+          bridgeMode: 'terminal_workspace_bridge',
+          inboxPath,
+          envelope,
+        }
+      }
+      const inboxFile = `${envelope.taskRunId}.json`
+      const inboxPath = `.thingweave/bot-inbox/${inboxFile}`
+      const inboxPayload = JSON.stringify(envelope, null, 2) + '\n'
+      const written = await workspaceBotFile(workspaceInfo.get(workspaceId), 'bot-inbox', inboxFile, {
+        write: inboxPayload,
+      }).catch(() => false)
+      if (!written) {
+        // Cannot write the workspace envelope or read staged bot-runs back, so confirmation gating
+        // cannot be supported here. Stop the controlled task instead of sending any auto-write brief.
+        return {
+          ok: false,
+          mode: 'orca_bot',
+          prompt: confirmOnlyPrompt,
+          degradedReason:
+            hasExplicitSession && !preferredTerminal
+              ? 'target_session_unavailable'
+              : 'inbox_write_unavailable',
+          bridgeMode: 'terminal_workspace_bridge',
+        }
+      }
+      const bridgePrompt = botBridgeBrief(envelope, inboxPath, v.locale, false)
+      let sentToTerminal = false
+      let terminalId: string | undefined
+      if (preferredTerminal && host.has('terminal.sendText')) {
+        const sent = await host
+          .call('terminal.sendText', {
+            terminalId: preferredTerminal.id,
+            text: botBridgeBrief(envelope, inboxPath, v.locale, true),
+            enter: true,
+          })
+          .catch(() => ({ accepted: false }))
+        if (sent.accepted) {
+          sentToTerminal = true
+          terminalId = preferredTerminal.id
+          if (host.has('terminal.focus'))
+            await host.call('terminal.focus', { terminalId }).catch(() => {})
+        }
+      }
+      const now = new Date().toISOString()
+      const runState: BotRunState = {
+        taskRunId: envelope.taskRunId,
+        requestKey: envelope.requestKey,
+        projectId: v.projectId,
+        workspaceId,
+        targetSessionId,
+        recordRevision: d.revision,
+        bomSnapshotSeq: d.seq,
+        bomSnapshotHash: envelope.bomSnapshotHash,
+        bridgeMode: 'terminal_workspace_bridge',
+        bridgeStatus: sentToTerminal ? 'sent_to_terminal' : 'inbox_only_fallback',
+        ...(terminalId ? { terminalId } : {}),
+        inboxPath,
+        status: 'pending',
+        items: buildInitialItemSopProgress(d, v.locale, envelope.stlVerificationState),
+        createdAt: now,
+        updatedAt: now,
+      }
+      await botStore.upsertRun(runState)
+      notify()
+      return {
+        ok: true,
+        mode: 'orca_bot',
+        prompt: bridgePrompt,
+        ...(terminalId ? { terminalId } : {}),
+        ...(sentToTerminal
+          ? {}
+          : {
+              degradedReason:
+                hasExplicitSession && !preferredTerminal ? 'target_session_unavailable' : 'no_active_terminal',
+            }),
+        taskRunId: envelope.taskRunId,
+        requestKey: envelope.requestKey,
+        deduplicated: false,
+        bridgeMode: 'terminal_workspace_bridge',
+        inboxPath,
+        envelope,
+      }
+    }
     try {
       if (!workspaceId || bindings.get(workspaceId)?.projectId !== v.projectId) throw new Failure(404)
       let terminalId: string
@@ -859,6 +1265,221 @@ export function engine(
     } catch {
       return { ...fallback, degradedReason: 'unavailable' }
     }
+  }
+  async function botGetState(v: Requests['bot.getState'][0]): Promise<Requests['bot.getState'][1]> {
+    const wsId = v.workspaceId !== undefined ? v.workspaceId : (links[v.projectId] ?? null)
+    let runs = botStore.getRunsForProject(v.projectId, wsId, v.targetSessionId)
+    if (wsId) {
+      const ws = workspaceInfo.get(wsId)
+      let mutated = false
+      for (const run of runs) {
+        if (run.status !== 'pending' && run.status !== 'running' && run.status !== 'pending_confirm') continue
+        const raw = await workspaceBotFile(ws, 'bot-runs', `${run.taskRunId}.json`, { read: true }).catch(
+          () => null,
+        )
+        if (typeof raw !== 'string') continue
+        try {
+          const parsed = JSON.parse(raw) as BotRunFileUpdate
+          const updated = await botStore.applyRunFileUpdate(wsId, parsed)
+          if (updated?.changed) mutated = true
+        } catch {}
+      }
+      if (mutated) {
+        runs = botStore.getRunsForProject(v.projectId, wsId, v.targetSessionId)
+        notify()
+      }
+    }
+    const isActionableProposal = (run: BotRunState) =>
+      Boolean(
+        run.proposal &&
+          (run.proposal.status === 'pending_confirm' ||
+            run.proposal.status === 'conflict' ||
+            run.proposal.status === 'failed' ||
+            run.proposal.status === 'applying'),
+      )
+    const activeRun =
+      runs.find((r) => isActionableProposal(r)) ??
+      runs.find((r) => r.status === 'running') ??
+      runs.find((r) => r.status === 'pending') ??
+      runs[0] ??
+      null
+    const hasActiveWork = runs.some(
+      (r) => r.status === 'pending' || r.status === 'running' || r.proposal?.status === 'pending_confirm',
+    )
+    return { runs, activeRun, hasActiveWork }
+  }
+  async function botStageProposal(
+    v: Requests['bot.stageProposal'][0],
+  ): Promise<Requests['bot.stageProposal'][1]> {
+    // Unconfirmed proposals are strictly staged in plugin storage; never mutate BOM or call localize_hardware_bom here.
+    const staged = await botStore.stageProposal({
+      taskRunId: v.taskRunId,
+      scope: {
+        workspaceId: v.workspaceId,
+        projectId: v.projectId,
+        targetSessionId: v.targetSessionId,
+      },
+      baseRecordRevision: v.baseRecordRevision,
+      baseSnapshotSeq: v.baseSnapshotSeq,
+      proposedMaterials: v.proposedMaterials,
+      summary: v.summary,
+      changes: v.changes,
+      items: v.items,
+      proposalId: v.proposalId,
+    })
+    if (!staged) throw new Failure(409)
+    notify()
+    return staged
+  }
+  async function botConfirmWriteback(
+    v: Requests['bot.confirmWriteback'][0],
+  ): Promise<Requests['bot.confirmWriteback'][1]> {
+    requireWrite()
+    const expectedScope: BotScope = {
+      workspaceId: v.workspaceId,
+      projectId: v.projectId,
+      targetSessionId: v.targetSessionId,
+    }
+    const found = botStore.findProposal({
+      proposalId: v.proposalId,
+      taskRunId: v.taskRunId,
+      scope: expectedScope,
+    })
+    if (found?.ambiguous) throw new Failure(409, 'proposal_stale')
+    if (!found) throw new Failure(404, 'proposal_stale')
+    const actualScope: BotScope = {
+      workspaceId: found.proposal.workspaceId,
+      projectId: found.proposal.projectId,
+      targetSessionId: found.proposal.targetSessionId,
+    }
+    if (!sameScope(actualScope, expectedScope)) throw new Failure(403)
+    if (v.taskRunId && found.run.taskRunId !== v.taskRunId) throw new Failure(409, 'proposal_stale')
+    if (
+      found.proposal.status !== 'pending_confirm' &&
+      found.proposal.status !== 'conflict' &&
+      found.proposal.status !== 'failed'
+    ) {
+      throw new Failure(409, 'proposal_stale')
+    }
+    const actualMaterialsHash =
+      found.proposal.proposedMaterialsHash ?? computeBomSnapshotHash(found.proposal.proposedMaterials)
+    if (v.expectedMaterialsHash && actualMaterialsHash !== v.expectedMaterialsHash) {
+      throw new Failure(409, 'proposal_stale')
+    }
+    if (v.expectedBaseRevision !== undefined && found.proposal.baseRecordRevision !== v.expectedBaseRevision) {
+      throw new Failure(409, 'proposal_stale')
+    }
+    if (
+      v.expectedBaseSnapshotSeq !== undefined &&
+      found.proposal.baseSnapshotSeq !== v.expectedBaseSnapshotSeq
+    ) {
+      throw new Failure(409, 'proposal_stale')
+    }
+    const taskRunId = found.run.taskRunId
+    const remote = await connected<Remote>(v.projectId, 'project_get')
+    const remoteRevision = remote.project.record_revision
+    const remoteSnapshotSeq = remote.latest_bom_snapshot?.snapshot_seq ?? null
+    if (
+      !v.rebaseToLatest &&
+      (remoteRevision !== found.proposal.baseRecordRevision ||
+        remoteSnapshotSeq !== found.proposal.baseSnapshotSeq)
+    ) {
+      const conflicted = (await botStore.updateProposal(v.proposalId, expectedScope, {
+        taskRunId,
+        status: 'conflict',
+        conflictReason: `Remote revision ${remoteRevision} (snapshot ${remoteSnapshotSeq ?? 'none'}) differs from base revision ${found.proposal.baseRecordRevision} (snapshot ${found.proposal.baseSnapshotSeq ?? 'none'}).`,
+        remoteRevision,
+        remoteSnapshotSeq,
+      }))!
+      notify()
+      return { status: 'conflict', proposal: conflicted }
+    }
+    await botStore.updateProposal(v.proposalId, expectedScope, { taskRunId, status: 'applying' })
+    const row = projects.find((p) => p.id === v.projectId)
+    const req = remote.project.requirements
+    const conditions = remote.requirement_impact_review?.changed_constraints
+    const snapshotSeq = remoteSnapshotSeq ?? row?.latest_snapshot_seq ?? null
+    const requestKey = `bot-wb-${taskRunId}-${found.proposal.proposalId}-${v.rebaseToLatest ? remoteRevision : found.proposal.baseRecordRevision}`
+    try {
+      const saved = snapshotSeq
+        ? await connected<Saved>(v.projectId, 'project_get', { snapshot_seq: snapshotSeq })
+        : null
+      const preserved = preservedSnapshotInput(saved?.input)
+      const fields: Fields = {
+        ...blank,
+        title: remote.project.title,
+        purpose: req.purpose ?? '',
+        country: conditions?.shipping_country ?? row?.shipping_country ?? '',
+        solderless:
+          conditions?.solderless_required ??
+          row?.solderless_hint ??
+          (typeof preserved.solderless_only === 'boolean' ? preserved.solderless_only : false),
+        budget: req.budget,
+        qty:
+          req.quantity ??
+          (typeof preserved.quantity_multiplier === 'number' ? preserved.quantity_multiplier : null),
+        materials: found.proposal.proposedMaterials,
+      }
+      await calculate({ fields, locale: v.locale, requestKey }, true, v.projectId, preserved)
+      await list()
+      const updatedDetail = await detail(v.projectId, v.locale)
+      const applied = (await botStore.updateProposal(v.proposalId, expectedScope, {
+        taskRunId,
+        status: 'applied',
+        remoteRevision: updatedDetail.revision,
+        remoteSnapshotSeq: updatedDetail.seq,
+        runStatus: 'completed',
+      }))!
+      notify()
+      return { status: 'applied', proposal: applied, snapshot: snapshot(), detail: updatedDetail }
+    } catch (error) {
+      const detailMessage = error instanceof Error ? error.message : 'Writeback failed'
+      const failed = (await botStore.updateProposal(v.proposalId, expectedScope, {
+        taskRunId,
+        status: 'failed',
+        errorDetail: detailMessage,
+      }))!
+      notify()
+      return { status: 'failed', proposal: failed }
+    }
+  }
+  async function botDismissProposal(
+    v: Requests['bot.dismissProposal'][0],
+  ): Promise<Requests['bot.dismissProposal'][1]> {
+    const expectedScope: BotScope = {
+      workspaceId: v.workspaceId,
+      projectId: v.projectId,
+      targetSessionId: v.targetSessionId,
+    }
+    const found = botStore.findProposal({
+      proposalId: v.proposalId,
+      taskRunId: v.taskRunId,
+      scope: expectedScope,
+    })
+    if (found?.ambiguous) throw new Failure(409, 'proposal_stale')
+    if (!found) throw new Failure(404, 'proposal_stale')
+    const actualScope: BotScope = {
+      workspaceId: found.proposal.workspaceId,
+      projectId: found.proposal.projectId,
+      targetSessionId: found.proposal.targetSessionId,
+    }
+    if (!sameScope(actualScope, expectedScope)) throw new Failure(403)
+    if (v.taskRunId && found.run.taskRunId !== v.taskRunId) throw new Failure(409, 'proposal_stale')
+    if (found.proposal.status === 'applied' || found.proposal.status === 'applying')
+      throw new Failure(409, 'proposal_stale')
+    const actualMaterialsHash =
+      found.proposal.proposedMaterialsHash ?? computeBomSnapshotHash(found.proposal.proposedMaterials)
+    if (v.expectedMaterialsHash && actualMaterialsHash !== v.expectedMaterialsHash) {
+      throw new Failure(409, 'proposal_stale')
+    }
+    const dismissed = await botStore.updateProposal(v.proposalId, expectedScope, {
+      taskRunId: found.run.taskRunId,
+      status: 'dismissed',
+      runStatus: 'completed',
+    })
+    if (!dismissed) throw new Failure(404)
+    notify()
+    return dismissed
   }
   async function syncToRepo({
     projectId,
@@ -895,6 +1516,10 @@ export function engine(
     workspaceChanged,
     createAndLink,
     dispatch,
+    botGetState,
+    botStageProposal,
+    botConfirmWriteback,
+    botDismissProposal,
     syncToRepo,
     listTerminals,
     moveToTrash,
@@ -918,5 +1543,10 @@ export function engine(
     link,
     open,
     fail,
+    checkForUpdate,
+    dismissUpdate,
+    hydrateAuth,
+    retryAuth,
+    close,
   }
 }
