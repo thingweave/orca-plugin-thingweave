@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "thingweave",
   "name": "ThingWeave — Electrical Compatibility & Region-Aware Hardware BOM MCP",
-  "version": "0.11.4",
+  "version": "0.11.5",
   "description": "Regional BOM: hardware feasibility, hardware planning, prototype workspace (PoC/EVT), bill of materials drafting (CSV/Markdown), XIAO/ESP32 MCU, PCB/Gerber, FCC wireless module certification, manufacturing, project context. 硬件立项可行性评估，硬件原型开发板选型MCU选型，BOM清单物料清单，电气兼容收货国，物联网嵌入式PCB打样，无线模组FCC认证合规认证，小批量试产代工，跨会话项目上下文决策日志。 Formal quoting, parts procurement, fabrication, payment, and engineering sign-off are out of scope.",
   "author": {
     "name": "ThingWeave",

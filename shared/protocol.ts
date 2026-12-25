@@ -8,7 +8,7 @@ import type {
   StagedBomProposal,
 } from './bot-loop-contract.ts'
 
-export const STUDIO_VERSION = '0.11.4'
+export const STUDIO_VERSION = '0.11.5'
 export const UPDATE_COMMAND = 'orca plugin update thingweave.thingweave'
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/
 export function compareSemver(a: string, b: string): -1 | 0 | 1 | null {
