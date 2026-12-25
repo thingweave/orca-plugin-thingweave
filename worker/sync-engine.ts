@@ -45,7 +45,7 @@ import {
   type BotRunState,
   type BotScope,
 } from '../shared/bot-loop-contract.ts'
-import type { authentication } from './auth.ts'
+import { STUDIO_CLIENT_NAME, type authentication } from './auth.ts'
 import { lstat, mkdir, readFile, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative } from 'node:path'
 
@@ -139,6 +139,22 @@ async function workspaceBotFile(
   return true
 }
 
+export function studioClientLabel(clientId: string | null | undefined): string | null {
+  const id = (clientId ?? '').trim()
+  if (!id) return null
+  const tag = id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8) || 'client'
+  return `${STUDIO_CLIENT_NAME} (${tag})`
+}
+export function isCurrentStudioConnectionClient(
+  rowClient: unknown,
+  clientId?: string | null,
+): boolean {
+  if (typeof rowClient !== 'string' || !rowClient) return false
+  const expected = studioClientLabel(clientId)
+  if (!expected) return false
+  if (rowClient === expected) return true
+  return rowClient.toLowerCase() === STUDIO_CLIENT_NAME.toLowerCase()
+}
 export function injectProject(bindings: Map<string, Binding>, event: LaunchEvent) {
   const bound = event.workspaceId && bindings.get(event.workspaceId)
   if (!bound) return event
@@ -552,14 +568,15 @@ export function engine(
       return (await call<{ projects: Project[] }>('projects_list')).projects
     }
   }
+  type ListedConnection = { project_id: string; connection_id: string; client?: string }
   async function fetchConnectionsList() {
-    return call<{ connections: { project_id: string; connection_id: string }[] }>('connections_list').catch(
+    return call<{ connections: ListedConnection[] }>('connections_list').catch(
       () => null,
     )
   }
   async function applyProjects(
     rows: Project[],
-    connData?: { connections: { project_id: string; connection_id: string }[] } | null,
+    connData?: { connections: ListedConnection[] } | null,
     expectedMutationVersion?: number,
   ) {
     if (expectedMutationVersion !== undefined && mutationVersion !== expectedMutationVersion) return false
@@ -580,11 +597,22 @@ export function engine(
     await reconcile()
     if (expectedMutationVersion !== undefined && mutationVersion !== expectedMutationVersion) return false
     if (connData?.connections) {
-      for (const item of connData.connections) {
-        if (projects.some((p) => p.id === item.project_id && !p.deleted_at)) {
-          connections[item.project_id] = item.connection_id
+      const activeClientId = auth.clientId?.()
+      const expectedLabel = studioClientLabel(activeClientId)
+      const nextConnections: Record<string, string> = {}
+      const exactMatches = new Set<string>()
+      if (expectedLabel) {
+        for (const item of connData.connections) {
+          if (!projects.some((p) => p.id === item.project_id && !p.deleted_at)) continue
+          if (!isCurrentStudioConnectionClient(item.client, activeClientId)) continue
+          const isExact = item.client === expectedLabel
+          if (!nextConnections[item.project_id] || (isExact && !exactMatches.has(item.project_id))) {
+            nextConnections[item.project_id] = item.connection_id
+            if (isExact) exactMatches.add(item.project_id)
+          }
         }
       }
+      connections = nextConnections
     }
     if (expectedMutationVersion !== undefined && mutationVersion !== expectedMutationVersion) return false
     await cache()

@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { Host, Snapshot } from '../shared/protocol.ts'
 import { Failure, origin, type Send } from './http-client.ts'
+export const STUDIO_CLIENT_NAME = 'ThingWeave Studio (Orca)'
 const clientKey = 'studio.oauth.client.v1',
   secretKey = 'thingweave.oauth.tokens.v1',
   hasSignedInKey = 'studio.auth.hasSignedIn.v1',
@@ -205,7 +206,7 @@ export function authentication(
     const saved = (await api.storage.get(clientKey)) as Client | null
     if (saved?.redirectUri === redirectUri && now() - saved.registeredAt < 179 * 86400000) return saved
     const data = await send<{ client_id: string }>('/oauth/register', {
-      client_name: 'ThingWeave Studio (Orca)',
+      client_name: STUDIO_CLIENT_NAME,
       redirect_uris: [redirectUri],
       token_endpoint_auth_method: 'none',
       grant_types: ['authorization_code', 'refresh_token'],
@@ -720,9 +721,13 @@ export function authentication(
     })
     return { authorizeUrl: origin + '/authorize?' + args, flowId }
   }
+  function clientId() {
+    return tokens?.clientId ?? ''
+  }
   return {
     init,
     view,
+    clientId,
     identify,
     authorize,
     begin,
