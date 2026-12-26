@@ -320,6 +320,13 @@ export const copy = {
   'detail.solderless': ['仅免焊插线', 'Solderless only'],
   'detail.bomHeading': ['物料清单与体检', 'BOM & checks'],
   'detail.editBom': ['编辑清单', 'Edit BOM'],
+  'detail.discardBomTitle': ['放弃未保存的清单改动？', 'Discard unsaved parts edits?'],
+  'detail.discardBomDesc': [
+    '放弃后将恢复为上次体检保存的清单内容，当前未保存的修改会丢失。',
+    'Your unsaved edits will be discarded and the last saved parts list will be restored.',
+  ],
+  'detail.keepEditing': ['继续编辑', 'Keep editing'],
+  'detail.discardBomConfirm': ['放弃改动', 'Discard changes'],
   'detail.recalculate': ['重新体检与算价', 'Recalculate BOM'],
   'detail.impactBanner': [
     '你刚改了条件，有 {{n}} 个零件不再匹配，建议重算清单',
@@ -440,6 +447,19 @@ export const copy = {
   'check.more': ['请核对接线', 'Check wiring'],
   'check.priced': ['已计价', 'Priced'],
   'check.pending': ['待核价', 'Pending'],
+  'check.pendingWithRef': ['待核价 · 参考价 {{amount}}', 'Pending · Ref {{amount}}'],
+  'check.pendingWithUnitRef': ['待核价 · 参考单价 {{amount}}', 'Pending · Ref {{amount}}/ea'],
+  'check.pendingWithPackRef': ['待核价 · 参考价 {{amount}}/{{pack}}装', 'Pending · Ref {{amount}}/{{pack}}pk'],
+  'check.refTooltip': [
+    '国际零售参考价，不计入应付总价',
+    'International reference price only; excluded from payable total',
+  ],
+  'check.selfProvided': ['自备耗材/五金', 'Self-provided'],
+  'check.selfProvidedSummary': [
+    '另含 {{n}} 项自备耗材/五金（不计入电子采购总价）',
+    '{{n}} self-provided items excluded from electronic total',
+    '1 self-provided item excluded from electronic total',
+  ],
   'check.none': ['暂未匹配到报价，补充型号后重算', 'No matched quotes yet'],
   'detail.preSoldered': [
     '主板需要预焊排针，建议换用预焊版 XIAO ESP32-S3（{{sku}}）。',
