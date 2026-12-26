@@ -741,8 +741,16 @@ ul {
 .partName .name {
   font-weight: 500;
 }
+.part > span:not(.amount) {
+  flex: none;
+}
 .amount {
   font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.selfProvidedNote {
+  line-height: 1.4;
 }
 .partName .muted:empty {
   display: none;
@@ -1397,6 +1405,19 @@ dialog input.wide {
   color: var(--muted);
   opacity: 0.6;
   cursor: default;
+}
+.bomActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.bomActions button {
+  min-height: 34px;
+}
+.bomActions .filled {
+  padding-inline: 14px;
 }
 .updated,
 .reflow .summary ul {

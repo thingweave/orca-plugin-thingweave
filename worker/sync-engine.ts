@@ -47,10 +47,12 @@ import {
 } from '../shared/bot-loop-contract.ts'
 import { STUDIO_CLIENT_NAME, type authentication } from './auth.ts'
 import { lstat, mkdir, readFile, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { isAbsolute, join, relative } from 'node:path'
 
 const preferredKey = 'studio.preferredAgent.v1'
 const csvPath = 'hardware/bom.csv'
+const snapshotPath = '.thingweave/project.snapshot.json'
 const infoPath = '.thingweave/project.json'
 function local(ws: WorkspaceInfo) {
   return (ws.hostId === null || ws.hostId === 'local') && isAbsolute(ws.path)
@@ -65,8 +67,8 @@ async function stat(path: string) {
 
 async function workspaceFile(
   ws: WorkspaceInfo | undefined,
-  path: typeof csvPath | typeof infoPath,
-  action: { write: string } | { remove: string },
+  path: typeof csvPath | typeof infoPath | typeof snapshotPath,
+  action: { write: string; current?: () => boolean } | { remove: string },
 ) {
   if (!ws || !local(ws) || ws.path.split(/[\\/]/).includes('..')) return false
   if (!(await lstat(ws.path)).isDirectory()) return false
@@ -89,6 +91,7 @@ async function workspaceFile(
     await writeFile(temp, action.write, { flag: 'wx', mode: 0o600 })
     try {
       if ((await realpath(dir)) !== dir) return false
+      if (action.current && !action.current()) return false
       await rename(temp, file)
     } finally {
       await unlink(temp).catch(() => {})
@@ -190,11 +193,15 @@ function parseUpdateState(raw: unknown): UpdateCheckState | undefined {
     ...(dismissedVersion ? { dismissedVersion } : {}),
   }
 }
+type Preferences = { shipping_country?: string | null; solderless_only?: boolean | null }
 type Remote = {
   project: {
     title: string
+    requirements_version?: number
     record_revision: number
+    studio_preferences?: Preferences
     requirements: {
+      studio_preferences?: Preferences
       purpose: string | null
       budget: Fields['budget']
       quantity: number | null
@@ -204,7 +211,7 @@ type Remote = {
       delivery_date: string | null
     }
   }
-  latest_bom_snapshot?: { snapshot_seq: number }
+  latest_bom_snapshot?: { snapshot_seq: number; result_digest?: string; result?: MirrorResult } | null
   latest_snapshot?: Saved | null
   requirement_impact_review?: {
     affected_parts: ImpactPart[]
@@ -213,14 +220,73 @@ type Remote = {
 }
 type Pending = Mutation & { rejected?: boolean }
 type Cache = { session: string; projects: Project[]; connections: Record<string, string> }
+type MirrorLine = NonNullable<Result['lines']>[number] & {
+  pack_size?: number
+  packs_needed?: number
+  line_subtotal_usd?: number | null
+  reference_quote?: { packs_needed?: number }
+}
+type MirrorResult = { lines?: MirrorLine[] }
 type Saved = {
-  snapshot?: { snapshot_seq?: number }
+  snapshot?: { snapshot_seq?: number; result_digest?: string }
   input?: Record<string, unknown> & {
     pasted_bom?: string
     items?: Part[]
     enclosure_constraints?: Record<string, unknown>
   }
-  result?: Result
+  result?: Omit<Result, 'lines'> & MirrorResult
+}
+function snapshotJson(id: string, remote: Remote, saved?: Saved | null) {
+  const { project, latest_bom_snapshot: latest } = remote
+  const req = project.requirements
+  const lines = latest?.result?.lines ?? saved?.result?.lines ?? []
+  const payload = {
+    project_id: id,
+    requirements_version: project.requirements_version ?? null,
+    record_revision: project.record_revision,
+    snapshot_seq: latest?.snapshot_seq ?? null,
+    result_digest: latest?.result_digest ?? saved?.snapshot?.result_digest ?? null,
+    requirements: {
+      budget: req.budget ?? null,
+      quantity: req.quantity ?? null,
+      delivery_date: req.delivery_date ?? null,
+      constraints: req.constraints ?? null,
+      studio_preferences: preferences(project) ?? null,
+    },
+    bom: lines.map((line) => ({
+      line_id: line.line_id,
+      mpn: line.mpn ?? null,
+      quantity: line.quantity,
+      pack_size: line.pack_size ?? line.reference_quote?.pack_size ?? null,
+      packs_needed: line.packs_needed ?? line.reference_quote?.packs_needed ?? null,
+      pricing_status: line.pricing_status ?? null,
+      line_subtotal_usd: line.line_subtotal_usd ?? null,
+      reference_quote: line.reference_quote ?? null,
+    })),
+  }
+  const canonical = JSON.stringify(payload, (_, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map((key) => [key, value[key]]),
+        )
+      : value,
+  )
+  const snapshot_sha256 = createHash('sha256').update(canonical).digest('hex')
+  return (
+    JSON.stringify(
+      {
+        schema_version: 1,
+        readonly: true,
+        ...payload,
+        synced_at: new Date().toISOString(),
+        snapshot_sha256,
+      },
+      null,
+      2,
+    ) + '\n'
+  )
 }
 const strippedSavedInputKeys = new Set([
   'pasted_bom',
@@ -250,13 +316,17 @@ function partsText(items?: { name: string; quantity?: number }[]) {
     ),
   ].join('\n')
 }
-function setConstraint(source: string | null, key: string, value: string | boolean | null) {
-  try {
-    const obj = JSON.parse(source || '{}')
-    if (obj && typeof obj === 'object' && !Array.isArray(obj)) return JSON.stringify({ ...obj, [key]: value })
-  } catch {}
-  const text = (source ?? '').replace(new RegExp('(?:^|\\n)\\{"' + key + '":[^\\n]*\\}$'), '')
-  return [text, JSON.stringify({ [key]: value })].filter(Boolean).join('\n')
+function preferences(project: Remote['project']) {
+  return project.studio_preferences ?? project.requirements.studio_preferences
+}
+function assemblyFields(remote: Remote, row?: Project, fallback = false) {
+  const conditions = remote.requirement_impact_review?.changed_constraints
+  const prefs = preferences(remote.project)
+  const country = conditions?.shipping_country ?? prefs?.shipping_country
+  return {
+    country: country === undefined ? (row?.shipping_country ?? '') : (country ?? ''),
+    solderless: conditions?.solderless_required ?? prefs?.solderless_only ?? row?.solderless_hint ?? fallback,
+  }
 }
 export function engine(
   api: Host,
@@ -432,6 +502,31 @@ export function engine(
       .sort((a, b) => Number(b.isFocused) - Number(a.isFocused))
     if (newlyListed) await reconcile(true)
   }
+  const mirrorReads = new Map<string, symbol>()
+  async function refreshMirror(id: string, remote?: Remote, saved?: Saved | null) {
+    const ws = links[id]
+    const workspace = workspaceInfo.get(ws)
+    if (!workspace || !local(workspace) || bindings.get(ws)?.projectId !== id) return
+    const read = Symbol()
+    mirrorReads.set(ws, read)
+    const current = () => mirrorReads.get(ws) === read && bindings.get(ws)?.projectId === id
+    try {
+      remote ??= await latestProject(id)
+      const latest = remote.latest_bom_snapshot
+      if (!latest || !current()) return
+      saved ??= remote.latest_snapshot
+      if (!latest.result && !saved)
+        saved = await connected<Saved>(id, 'project_get', { snapshot_seq: latest.snapshot_seq })
+      if (saved?.snapshot?.snapshot_seq !== undefined && saved.snapshot.snapshot_seq !== latest.snapshot_seq)
+        return
+      if (current())
+        await workspaceFile(workspace, snapshotPath, { write: snapshotJson(id, remote, saved), current })
+    } catch {
+      // A local mirror failure must never cause a successful cloud mutation to be retried.
+    } finally {
+      if (current()) mirrorReads.delete(ws)
+    }
+  }
   async function reconcile(force = false) {
     const previous = new Map(bindings)
     bindings.clear()
@@ -446,8 +541,11 @@ export function engine(
     }
     if (changed) await storage.set(linksKey, links)
     for (const [ws, old] of previous) {
-      if (bindings.get(ws)?.projectId !== old.projectId)
+      if (bindings.get(ws)?.projectId !== old.projectId) {
+        mirrorReads.delete(ws)
+        await workspaceFile(workspaceInfo.get(ws), snapshotPath, { remove: old.projectId }).catch(() => false)
         await workspaceFile(workspaceInfo.get(ws), infoPath, { remove: old.projectId }).catch(() => false)
+      }
     }
     for (const [ws, bound] of bindings) {
       const old = previous.get(ws)
@@ -471,6 +569,12 @@ export function engine(
           2,
         ) + '\n'
       await workspaceFile(workspaceInfo.get(ws), infoPath, { write }).catch(() => false)
+      if (
+        old?.projectId === bound.projectId &&
+        old.snapshotSeq !== bound.snapshotSeq &&
+        connections[bound.projectId]
+      )
+        void refreshMirror(bound.projectId)
     }
   }
   async function workspaceChanged(removedId?: string, eventFocus?: string) {
@@ -650,18 +754,16 @@ export function engine(
       throw e
     }
   }
-  async function detail(id: string, locale: Locale, snapshotSeq?: number): Promise<Detail> {
-    let remote: Remote
-    if (snapshotSeq) {
-      remote = await connected<Remote>(id, 'project_get')
-    } else {
-      try {
-        remote = await connected<Remote>(id, 'project_get', { include_latest_snapshot: true })
-      } catch (e) {
-        if (!(e instanceof Failure && e.status === 400)) throw e
-        remote = await connected<Remote>(id, 'project_get')
-      }
+  async function latestProject(id: string) {
+    try {
+      return await connected<Remote>(id, 'project_get', { include_latest_snapshot: true })
+    } catch (e) {
+      if (!(e instanceof Failure && e.status === 400)) throw e
+      return connected<Remote>(id, 'project_get')
     }
+  }
+  async function detail(id: string, locale: Locale, snapshotSeq?: number): Promise<Detail> {
+    const remote = snapshotSeq ? await connected<Remote>(id, 'project_get') : await latestProject(id)
     const {
       project,
       latest_bom_snapshot,
@@ -670,8 +772,7 @@ export function engine(
     } = remote
     const row = projects.find((p) => p.id === id)
     if (!row) throw new Failure(404)
-    const req = project.requirements,
-      conditions = review?.changed_constraints
+    const req = project.requirements
     const seq = snapshotSeq ?? latest_bom_snapshot?.snapshot_seq ?? row.latest_snapshot_seq ?? null
     const inlineMatches =
       !snapshotSeq &&
@@ -683,6 +784,8 @@ export function engine(
         ? latest_snapshot
         : await connected<Saved>(id, 'project_get', { snapshot_seq: seq })
       : null
+    if (latest_bom_snapshot)
+      await refreshMirror(id, remote, seq === latest_bom_snapshot.snapshot_seq ? saved : null)
     const items = saved?.input?.items
     const materials = saved?.input?.pasted_bom ?? (items?.length ? bomCsv(items) : (req.materials ?? ''))
     const fields = {
@@ -690,8 +793,7 @@ export function engine(
       purpose: req.purpose ?? '',
       budget: req.budget,
       qty: req.quantity,
-      country: conditions?.shipping_country ?? row.shipping_country ?? '',
-      solderless: conditions?.solderless_required ?? row.solderless_hint ?? false,
+      ...assemblyFields(remote, row),
       materials,
     }
     const impact = new Map(review?.affected_parts.map((p) => [p.line_id, partAdvice(p, locale)]))
@@ -814,11 +916,9 @@ export function engine(
       req = remote.project.requirements
     if (patch.materials !== undefined) {
       const row = projects.find((p) => p.id === id)!
-      const conditions = remote.requirement_impact_review?.changed_constraints
       const fields = {
         ...blank,
-        country: conditions?.shipping_country ?? row.shipping_country ?? '',
-        solderless: conditions?.solderless_required ?? row.solderless_hint ?? false,
+        ...assemblyFields(remote, row),
         budget: req.budget,
         qty: req.quantity,
         ...patch,
@@ -829,6 +929,7 @@ export function engine(
       )
         throw new Failure(409)
       await calculate({ fields, locale, requestKey }, true, id)
+      await refreshMirror(id)
       return
     }
     if (
@@ -849,10 +950,12 @@ export function engine(
       }
     }
     if (Object.keys(patch).some((key) => key !== 'title')) {
-      if (patch.country !== undefined)
-        req.specifications = setConstraint(req.specifications, 'studio_country', patch.country || null)
-      if (patch.solderless !== undefined)
-        req.constraints = setConstraint(req.constraints, 'studio_solderless', patch.solderless)
+      if (patch.country !== undefined || patch.solderless !== undefined)
+        req.studio_preferences = {
+          ...preferences(remote.project),
+          ...(patch.country !== undefined ? { shipping_country: patch.country || null } : {}),
+          ...(patch.solderless !== undefined ? { solderless_only: patch.solderless } : {}),
+        }
       if (patch.budget !== undefined) req.budget = patch.budget
       if (patch.purpose !== undefined) req.purpose = patch.purpose || null
       if (patch.qty !== undefined) req.quantity = patch.qty
@@ -862,6 +965,7 @@ export function engine(
         request_key: requestKey,
       })
     }
+    await refreshMirror(id)
   }
   function fail(e: unknown, id?: string) {
     if (e instanceof Failure && e.message === 'connection_revoked_rebind_blocked') sync = { kind: 'revoked' }
@@ -1551,6 +1655,7 @@ export function engine(
       (remoteRevision !== found.proposal.baseRecordRevision ||
         remoteSnapshotSeq !== found.proposal.baseSnapshotSeq)
     ) {
+      await refreshMirror(v.projectId, remote)
       const conflicted = (await botStore.updateProposal(v.proposalId, expectedScope, {
         taskRunId,
         status: 'conflict',
@@ -1564,7 +1669,6 @@ export function engine(
     await botStore.updateProposal(v.proposalId, expectedScope, { taskRunId, status: 'applying' })
     const row = projects.find((p) => p.id === v.projectId)
     const req = remote.project.requirements
-    const conditions = remote.requirement_impact_review?.changed_constraints
     const snapshotSeq = remoteSnapshotSeq ?? row?.latest_snapshot_seq ?? null
     const requestKey = `bot-wb-${taskRunId}-${found.proposal.proposalId}-${v.rebaseToLatest ? remoteRevision : found.proposal.baseRecordRevision}`
     try {
@@ -1576,11 +1680,7 @@ export function engine(
         ...blank,
         title: remote.project.title,
         purpose: req.purpose ?? '',
-        country: conditions?.shipping_country ?? row?.shipping_country ?? '',
-        solderless:
-          conditions?.solderless_required ??
-          row?.solderless_hint ??
-          (typeof preserved.solderless_only === 'boolean' ? preserved.solderless_only : false),
+        ...assemblyFields(remote, row, preserved.solderless_only === true),
         budget: req.budget,
         qty:
           req.quantity ??

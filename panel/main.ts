@@ -941,6 +941,7 @@ function top() {
 }
 function go(next: typeof tab) {
   openRun++
+  collapseCleanBomEdit(current())
   active = ''
   creating = false
   tab = next
@@ -1282,7 +1283,13 @@ function textField(f: Fields, k: 'title' | 'purpose' | 'materials', d?: Editor) 
     if ((e as InputEvent).isComposing) {
       if (d) {
         clearTimeout(d.timer)
-        d.dirtyFields.add(k)
+        if (k === 'materials') {
+          if (d.fields.materials !== d.base.fields.materials) d.dirtyFields.add(k)
+          else if (!d.saving) d.dirtyFields.delete(k)
+          syncBomControls(d)
+        } else {
+          d.dirtyFields.add(k)
+        }
       }
       return
     }
@@ -1292,8 +1299,15 @@ function textField(f: Fields, k: 'title' | 'purpose' | 'materials', d?: Editor) 
     }
     if (d) {
       mark(d, k)
-      if (k === 'materials') root.querySelector('.unchecked')?.removeAttribute('hidden')
+      if (k === 'materials') syncBomControls(d)
     } else if (!creating) invalidate()
+  }
+  if (d && k === 'materials') {
+    input.addEventListener('compositionend', () => {
+      f[k] = input.value
+      mark(d, k)
+      syncBomControls(d)
+    })
   }
   if (d && k !== 'materials') input.onblur = () => run(() => save(d))
   return input
@@ -1377,6 +1391,9 @@ function summary(r: Check, f: Fields, botRun?: BotRunState | null) {
         box.append(group('sample', el('strong', '', t('guest.samplePreview')), label(t('guest.sample'))))
     }
   }
+  if ((r.selfProvidedCount ?? 0) > 0) {
+    box.append(label(t('check.selfProvidedSummary', { n: r.selfProvidedCount! }), 'muted selfProvidedNote'))
+  }
   const pendingProposal =
     botRun?.proposal && ['pending_confirm', 'conflict', 'failed'].includes(botRun.proposal.status)
       ? botRun.proposal
@@ -1394,16 +1411,31 @@ function summary(r: Check, f: Fields, botRun?: BotRunState | null) {
           (line.sku && (c.before?.sku === line.sku || c.after?.sku === line.sku)),
       ),
     )
+    let amount: HTMLElement
+    if (typeof line.price === 'number') {
+      amount = label(money(line.price, currency, true), 'amount')
+    } else if (line.selfProvided) {
+      amount = label(t('check.selfProvided'), 'muted amount')
+    } else if (line.price === 'estimated') {
+      amount = label(t('check.priced'), 'muted amount')
+    } else if (line.referenceUnitUsd != null) {
+      const refMoney = money(line.referenceUnitUsd, line.referenceCurrency ?? 'USD', true)
+      const refText =
+        (line.referencePackSize ?? 1) > 1
+          ? t('check.pendingWithPackRef', { amount: refMoney, pack: line.referencePackSize! })
+          : line.quantity > 1
+            ? t('check.pendingWithUnitRef', { amount: refMoney })
+            : t('check.pendingWithRef', { amount: refMoney })
+      amount = label(refText, 'warn amount')
+      amount.title = t('check.refTooltip')
+    } else {
+      amount = label(t('check.pending'), 'warn amount')
+    }
     const part = group(
       hasPendingChange ? 'part partPendingChange' : 'part',
       name,
       label('×' + line.quantity),
-      typeof line.price === 'number'
-        ? label(money(line.price, currency, true), 'amount')
-        : label(
-            t(line.price === 'estimated' ? 'check.priced' : 'check.pending'),
-            line.price === 'estimated' ? 'muted amount' : 'warn amount',
-          ),
+      amount,
     )
     if (hasPendingChange) name.append(label(t('proposal.pendingBadge'), 'badge'))
     if (line.advice) name.append(label(line.advice, 'warn'))
@@ -1489,9 +1521,71 @@ function newProject() {
   )
   return body
 }
+function syncBomControls(d: Editor) {
+  if (active !== d.base.id) return
+  const hint = root.querySelector<HTMLElement>('.unchecked')
+  if (hint) hint.hidden = !d.dirtyFields.has('materials')
+  const saveBtn = root.querySelector<HTMLButtonElement>('.bomSaveBtn')
+  if (saveBtn) saveBtn.disabled = !d.fields.materials.trim() || !writable() || d.saving
+  const sendBtn = root.querySelector<HTMLButtonElement>('.localTools .sendBtn')
+  if (sendBtn) sendBtn.disabled = d.saving || d.dirtyFields.size > 0
+  const syncBtn = root.querySelector<HTMLButtonElement>('.localTools .syncBtn')
+  if (syncBtn) syncBtn.disabled = !d.fields.materials.trim() || d.dirtyFields.size > 0 || d.saving
+  const saved = root.querySelector<HTMLElement>('.detailTop .saved')
+  if (saved && state.sync.kind === 'idle' && writable() && !d.conflict && !d.saving) {
+    saved.textContent = t(d.dirtyFields.size ? 'pending' : 'detail.saved')
+    saved.classList.toggle('done', !d.dirtyFields.size)
+  }
+}
+function collapseCleanBomEdit(d?: Editor) {
+  if (!d || !d.editing || d.saving) return
+  if (d.fields.materials === d.base.fields.materials) {
+    d.dirtyFields.delete('materials')
+    d.editing = false
+  }
+}
+function exitBomEdit(d: Editor, restoreFocus = false) {
+  d.fields.materials = d.base.fields.materials
+  d.dirtyFields.delete('materials')
+  d.editing = false
+  problem = false
+  draw()
+  if (restoreFocus && active === d.base.id) {
+    root.querySelector<HTMLButtonElement>('.editBomBtn')?.focus()
+  }
+}
+function requestCancelBomEdit(d: Editor, restoreFocus = false) {
+  if (!d.editing || d.saving) return
+  if (d.fields.materials === d.base.fields.materials) {
+    exitBomEdit(d, restoreFocus)
+    return
+  }
+  const modal = popup(t('detail.discardBomTitle'))
+  modal.setAttribute('role', 'alertdialog')
+  modal.dataset.discardBom = 'true'
+  const keepBtn = button(t('detail.keepEditing'), () => modal.close(), 'outline keepEditingBtn')
+  const discardBtn = button(
+    t('detail.discardBomConfirm'),
+    () => {
+      modal.onclose = () => modal.remove()
+      modal.close()
+      exitBomEdit(d, restoreFocus)
+    },
+    'danger confirm discardBomConfirmBtn',
+  )
+  modal.onclose = () => {
+    modal.remove()
+    if (active === d.base.id && d.editing) {
+      root.querySelector<HTMLTextAreaElement>('.materials')?.focus()
+    }
+  }
+  modal.append(el('p', 'muted', t('detail.discardBomDesc')), group('line', keepBtn, discardBtn))
+  keepBtn.focus()
+}
 function mark(d: Editor, k: keyof Fields) {
   if (k === 'materials') {
-    d.dirtyFields.add(k)
+    if (d.fields.materials !== d.base.fields.materials) d.dirtyFields.add(k)
+    else if (!d.saving) d.dirtyFields.delete(k)
     return
   }
   for (const field of Object.keys(d.fields) as (keyof Fields)[]) {
@@ -1519,6 +1613,7 @@ async function save(d: Editor, recalculate = false) {
     return
   }
   if (!writable() || editors.get(d.base.id) !== d || d.conflict || state.sync.kind === 'conflict') return
+  if (recalculate && !d.fields.materials.trim()) return
   if (d.dirtyFields.has('title') && d.fields.title.trim().length < 2) {
     problem = true
     draw()
@@ -1608,7 +1703,7 @@ function workbench(d: Editor) {
           draw()
           root.querySelector<HTMLTextAreaElement>('.materials')?.focus()
         },
-        'outline',
+        'outline editBomBtn',
       ),
     )
   if (!d.editing && writable() && !detail.impact.length && fields.materials)
@@ -1622,14 +1717,14 @@ function workbench(d: Editor) {
   const sync = button(
     t('bom.syncBtn'),
     () => exportBom(detail.id),
-    'outline',
+    'outline syncBtn',
     t(fields.materials.trim() ? 'bom.syncBtnTitle' : 'bom.syncEmptyToast'),
   )
   sync.disabled = !fields.materials.trim() || d.dirtyFields.size > 0 || d.saving
   const send = button(
     t('dispatch.btn'),
     () => dispatch(state.projects.find((p) => p.id === detail.id)!),
-    'outline',
+    'outline sendBtn',
   )
   send.disabled = d.saving || d.dirtyFields.size > 0
   const botRun = botRuns.get(detail.id) ?? null
@@ -1698,11 +1793,11 @@ function workbench(d: Editor) {
   if (d.editing) {
     const hint = label(t('detail.unchecked'), 'warn unchecked')
     hint.hidden = !d.dirtyFields.has('materials')
-    bom.append(
-      hint,
-      textField(fields, 'materials', d),
-      button(t('detail.save'), () => save(d, true), 'filled'),
-    )
+    const cancelBtn = button(t('action.cancel'), () => requestCancelBomEdit(d, true), 'outline bomCancelBtn')
+    cancelBtn.disabled = d.saving
+    const saveBtn = button(t('detail.save'), () => save(d, true), 'filled bomSaveBtn')
+    saveBtn.disabled = !fields.materials.trim() || !writable() || d.saving
+    bom.append(hint, textField(fields, 'materials', d), group('bomActions', cancelBtn, saveBtn))
   } else if (detail.check) bom.append(summary(detail.check, detail.fields, botRun))
   else bom.append(fields.materials ? el('pre', '', fields.materials) : label(t('empty')))
   if (detail.seq) {
@@ -1949,8 +2044,10 @@ async function confirmProposalWriteback(proposal: StagedBomProposal, rebaseToLat
     if (res.snapshot) apply(res.snapshot, false)
     if (res.detail) {
       const existing = editors.get(res.detail.id)
-      if (existing) merge(existing, res.detail)
-      else editors.set(res.detail.id, edit(res.detail))
+      if (existing) {
+        merge(existing, res.detail)
+        collapseCleanBomEdit(existing)
+      } else editors.set(res.detail.id, edit(res.detail))
       updatedId = res.detail.id
     }
     await refreshBotState(proposal.projectId)
@@ -2046,6 +2143,7 @@ async function follow(p: Project, d: Editor) {
   notice(t('ws.followSwitchedToast', { title: p.title }))
 }
 async function open(id: string) {
+  if (active && active !== id) collapseCleanBomEdit(current())
   suggestedId = updatedId = ''
   const ticket = ++openRun
   if (editors.has(id) && state.sync.kind === 'offline') {
@@ -2272,7 +2370,16 @@ function draw() {
   root.scrollTop = scroll
 }
 document.addEventListener('keydown', (e) => {
-  if (!state || document.querySelector('dialog') || e.isComposing || !(e.metaKey || e.ctrlKey)) return
+  if (!state || document.querySelector('dialog') || e.isComposing) return
+  if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+    const d = current()
+    if (d?.editing) {
+      e.preventDefault()
+      requestCancelBomEdit(d, true)
+    }
+    return
+  }
+  if (!(e.metaKey || e.ctrlKey)) return
   if (
     e.key.toLowerCase() === 'f' &&
     signed() &&

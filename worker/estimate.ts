@@ -21,6 +21,15 @@ type Line = {
   mpn?: string
   supplier_part?: string
   supplier_reference?: { usd: number }
+  reference_unit_usd?: number | null
+  reference_quote?: {
+    unit_price?: number
+    pack_size?: number
+    currency?: string
+    source_url?: string
+  }
+  sourcing_category?: string
+  excluded_from_electronic_total?: boolean
   blocking_reasons?: string[]
   part_id?: string
   match_status?: string
@@ -37,9 +46,15 @@ export type Result = {
   saved_project?: { project_id: string | null; auto_saved: boolean; replayed?: boolean }
   region_coverage?: { tier: string }
   totals?: {
-    estimated_landed_cost_usd?: number
-    known_landed_subtotal_usd?: number
-    known_parts_subtotal_usd?: number
+    estimated_landed_cost_usd?: number | null
+    known_landed_subtotal_usd?: number | null
+    known_parts_subtotal_usd?: number | null
+    orderable_electronic_bom?: {
+      landed_total_usd?: number | null
+    }
+    self_provided_items?: {
+      count?: number
+    }
   }
   reference_cost?: { subtotal_usd?: number }
   savings_proof?: { total_savings_usd?: number; modeled_line_count?: number }
@@ -117,14 +132,22 @@ export function summarize(
             .map((f) => (locale === 'zh' ? f.message_zh : f.message_en)),
         }
       : undefined
+  const isSelfProvided = (line: Line) =>
+    line.excluded_from_electronic_total === true ||
+    line.sourcing_category === 'self_provided_consumable' ||
+    line.sourcing_category === 'self_provided_hardware'
+  const landedUsd =
+    r.totals?.estimated_landed_cost_usd ?? r.totals?.orderable_electronic_bom?.landed_total_usd
+  const selfProvidedCount =
+    r.totals?.self_provided_items?.count ?? (r.lines ?? []).filter(isSelfProvided).length
   return {
     landed,
-    subtotal: !landed || r.totals?.estimated_landed_cost_usd == null,
+    subtotal: !landed || landedUsd == null,
     usd:
       landed && r.savings_proof?.modeled_line_count === 0
         ? null
         : ((landed
-            ? (r.totals?.estimated_landed_cost_usd ?? r.totals?.known_landed_subtotal_usd)
+            ? (landedUsd ?? r.totals?.known_landed_subtotal_usd)
             : (r.reference_cost?.subtotal_usd ?? r.totals?.known_parts_subtotal_usd)) ?? null),
     savings: landed ? (r.savings_proof?.total_savings_usd ?? null) : null,
     sample: !!r.unlocked_sample_lever,
@@ -138,22 +161,40 @@ export function summarize(
     missing:
       kit?.slots.filter((s) => !s.present).map((s) => s[locale === 'zh' ? 'label_zh' : 'label_en']) ?? [],
     unpriced: r.unresolved_line_count ?? 0,
+    selfProvidedCount,
     lines: guest
       ? []
-      : (r.lines ?? []).map((line) => ({
-          name: line.name,
-          quantity: line.quantity,
-          sku: line.changes?.mpn || line.changes?.vendor_sku || line.mpn || line.supplier_part || '',
-          price: line.supplier_reference?.usd ?? (line.pricing_status === 'estimated' ? 'estimated' : null),
-          advice: advice.get(line.line_id) ?? wiring(line, locale),
-          match:
-            checked &&
-            line.match_status === 'matched' &&
-            !!line.part_id &&
-            !/case|cable/.test(line.part_id) &&
-            !line.blocking_reasons?.length &&
-            !advice.has(line.line_id),
-        })),
+      : (r.lines ?? []).map((line) => {
+          const selfProvided = isSelfProvided(line)
+          const refUnitUsd =
+            line.pricing_status === 'unknown' &&
+            !line.supplier_reference &&
+            (line.reference_unit_usd != null || line.reference_quote?.unit_price != null)
+              ? (line.reference_unit_usd ?? line.reference_quote?.unit_price ?? null)
+              : null
+          return {
+            name: line.name,
+            quantity: line.quantity,
+            sku: line.changes?.mpn || line.changes?.vendor_sku || line.mpn || line.supplier_part || '',
+            price: line.supplier_reference?.usd ?? (line.pricing_status === 'estimated' ? 'estimated' : null),
+            ...(refUnitUsd != null
+              ? {
+                  referenceUnitUsd: refUnitUsd,
+                  referencePackSize: line.reference_quote?.pack_size ?? 1,
+                  referenceCurrency: line.reference_quote?.currency ?? 'USD',
+                }
+              : {}),
+            ...(selfProvided ? { selfProvided: true } : {}),
+            advice: advice.get(line.line_id) ?? wiring(line, locale),
+            match:
+              checked &&
+              line.match_status === 'matched' &&
+              !!line.part_id &&
+              !/case|cable/.test(line.part_id) &&
+              !line.blocking_reasons?.length &&
+              !advice.has(line.line_id),
+          }
+        }),
   }
 }
 
