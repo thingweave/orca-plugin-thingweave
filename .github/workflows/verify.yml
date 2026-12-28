@@ -1,4 +1,4 @@
-# Embedded Python SHA-256: 2a0646c6baafb6c469474da4e9be510d8a6895ecb9b155a2f916c02c3cd3c0ee
+# Embedded Python SHA-256: 58f5552caae5b428c4f90bca218e808fff2d6b3299f3d2796bfa9f6688c8c4cd
 name: Verify plugin
 
 on:
@@ -196,6 +196,12 @@ jobs:
               check_file_exists(root, "assets/logo.svg", "gemini extension asset check", errors)
 
 
+          ORCA_WORKBENCH_FILES = frozenset({
+              "panel/system-workbench.ts",
+              "shared/workbench-model.ts",
+              "shared/workbench-sample.ts",
+              "shared/workbench-service.ts",
+          })
           ORCA_RUNTIME_FILES = frozenset({
               "panel/binding.ts",
               "panel/index.html",
@@ -205,6 +211,7 @@ jobs:
               "shared/examples.ts",
               "shared/i18n.ts",
               "shared/localizer-runtime.ts",
+              "shared/profile.ts",
               "shared/protocol.ts",
               "shared/studio.css",
               "worker/auth.ts",
@@ -213,7 +220,7 @@ jobs:
               "worker/http-client.ts",
               "worker/main.ts",
               "worker/sync-engine.ts",
-          })
+          }) | ORCA_WORKBENCH_FILES
           ORCA_SCREENSHOTS = {
               "screenshots/studio-projects-dark.png": "dark",
               "screenshots/studio-projects-light.png": "light",
@@ -264,9 +271,16 @@ jobs:
                       self.scripts.append((attrs.get("src"), attrs.get("type")))
 
 
-          def validate_orca_runtime(root: Path, errors: list[str]) -> None:
+          def validate_orca_runtime(root: Path, version: object, errors: list[str]) -> None:
+              # The mirror must pass verification before its first workbench sync.
+              # Only the intact pre-workbench layout may omit the three new files.
+              inventory = ORCA_RUNTIME_FILES
+              if version == "0.11.6" and not any((root / name).exists() for name in ORCA_WORKBENCH_FILES):
+                  inventory = inventory - ORCA_WORKBENCH_FILES
+              if version in ("0.11.6", "0.11.7") and not (root / "shared/profile.ts").exists():
+                  inventory = inventory - {"shared/profile.ts", "shared/workbench-service.ts"}
               seen = set()
-              pending = sorted(ORCA_RUNTIME_FILES)
+              pending = sorted(inventory)
               while pending:
                   name = pending.pop()
                   if name in seen:
@@ -281,6 +295,18 @@ jobs:
                   except (OSError, UnicodeError):
                       errors.append(f"Orca frame: could not read '{name}' as UTF-8")
                       continue
+                  if name == "shared/profile.ts" and source != """export const profile = {
+            name: 'production',
+            origin: 'https://thingweave.com',
+            timeouts: { release: 3000, poll: 6000, default: 15000 },
+          }
+          export const resource = profile.origin + '/mcp'
+          export const redirectUri = profile.origin + '/oauth/studio-callback'
+          export const storageKey = (key: string) => profile.name === 'production' ? key : profile.name + '.' + key
+          """:
+                      errors.append("Public Studio requires the production profile")
+                  if name == "shared/protocol.ts" and f"export const STUDIO_VERSION = '{version}'" not in source:
+                      errors.append("Studio version must match the manifest")
                   refs = []
                   if file.suffix == ".html":
                       parser = OrcaFrameHTML()
@@ -318,7 +344,7 @@ jobs:
                           errors.append(f"Orca frame '{name}': external or malformed resource reference")
                           continue
                       resolved = resolve_within_root(root, file.parent, ref)
-                      if not resolved or resolved.relative_to(root).as_posix() not in ORCA_RUNTIME_FILES:
+                      if not resolved or resolved.relative_to(root).as_posix() not in inventory:
                           errors.append(f"Orca frame '{name}': resource is outside the approved frame inventory")
                           continue
                       if not name.startswith("worker/") and resolved.relative_to(root).as_posix().startswith("worker/"):
@@ -440,7 +466,7 @@ jobs:
                       size += check_orca_png(root, name, (1280, 800), 1536, errors)
               if size > 8 * 1024 * 1024:
                   errors.append(f"{display}: images exceed combined 8 MiB budget")
-              validate_orca_runtime(root, errors)
+              validate_orca_runtime(root, version, errors)
 
               expected_contributes = {
                   "hooks": [{"event": "agent.launch.before"}],
