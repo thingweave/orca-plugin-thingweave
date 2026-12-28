@@ -1450,3 +1450,2227 @@ dialog input.wide {
     padding-inline: 5px;
   }
 }
+
+/* ==========================================================================
+   W1 · System Workbench Frame & Single Material Selection (1440×900 dark)
+   ========================================================================== */
+#studio.swActive,
+.swRelationDialog,
+.swGroupDialog {
+  --sw-canvas: #080808;
+  --sw-panel: #111312;
+  --sw-card: #191c1a;
+  --sw-map: #0d0f0e;
+  --sw-grid: #1a1f1b;
+  --sw-selected: #192923;
+  --sw-border-selected: #40765d;
+  --sw-border-panel: #2b312d;
+  --sw-divider: #242424;
+  --sw-control: #303030;
+  --sw-accent: #60cda1;
+  --sw-pending-bg: #2a2218;
+  --sw-pending-fg: #e3bd80;
+  --sw-danger: #f87171;
+  --sw-text-primary: #ffffff;
+  --sw-text-secondary: #a5a5a5;
+  --sw-text-muted-alt: #afb8b2;
+  --sw-text-annotation: #89968d;
+  --sw-font-sans: 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  --sw-font-brand: 'Inter', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --sw-font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+#studio.swActive {
+  background: #080808;
+  color: #ffffff;
+  color-scheme: dark;
+}
+.swRoot {
+  height: 100dvh;
+  width: 100%;
+  background: var(--sw-canvas);
+  color: var(--sw-text-primary);
+  font-family: var(--sw-font-sans);
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 16px;
+}
+.swRoot *,
+.swRoot *::before,
+.swRoot *::after {
+  box-sizing: border-box;
+}
+.swRoot h1,
+.swRoot h2,
+.swRoot h3,
+.swRoot h4,
+.swRoot p {
+  margin: 0;
+}
+.swRoot button {
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font-family: inherit;
+  font-weight: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.swRoot button:hover {
+  background: transparent;
+}
+.swRoot button:focus-visible {
+  outline: 2px solid var(--sw-accent);
+  outline-offset: 2px;
+}
+.swRoot svg {
+  flex: none;
+  display: block;
+}
+
+/* 1. Product bar (64px) */
+.swTopBar {
+  height: 64px;
+  padding: 0 28px;
+  border-bottom: 1px solid var(--sw-divider);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex: none;
+}
+.swBrandGroup {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+.swBrandMark {
+  width: 34px;
+  height: 34px;
+  padding: 6px;
+  border-radius: 8px;
+  background: var(--sw-selected);
+  border: 1px solid var(--sw-border-selected);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.swBrandMark svg {
+  width: 20px;
+  height: 20px;
+}
+.swBrandName {
+  font-family: var(--sw-font-brand);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 24px;
+  color: var(--sw-text-primary);
+  white-space: nowrap;
+}
+.swBrandSep {
+  font-family: var(--sw-font-mono);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--sw-text-annotation);
+}
+.swBrandSub {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--sw-text-secondary);
+  white-space: nowrap;
+}
+.swRoot .swAgentStatus {
+  font-family: var(--sw-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+  padding: 4px 8px;
+  margin-right: -8px;
+  border-radius: 6px;
+  transition: background 0.12s ease;
+}
+.swRoot .swAgentStatus.isConnected {
+  color: var(--sw-accent);
+}
+.swRoot .swAgentStatus.isDisconnected {
+  color: var(--sw-danger);
+}
+.swRoot .swAgentStatus:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+/* 2. Project overview & step nav (124px) */
+.swOverview {
+  min-height: 124px;
+  padding: 16px 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  flex: none;
+}
+.swProjectHeader {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+.swRoot .swBackBtn {
+  font-family: var(--sw-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-accent);
+  white-space: nowrap;
+  border-radius: 4px;
+  transition: opacity 0.12s ease;
+}
+.swRoot .swBackBtn:hover {
+  opacity: 0.85;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.swProjectTitle {
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 44px;
+  letter-spacing: -0.5px;
+  color: var(--sw-text-primary);
+  white-space: nowrap;
+}
+.swSampleBadge {
+  margin-left: 12px;
+  padding: 3px 8px;
+  border: 1px solid var(--sw-border-panel);
+  border-radius: 6px;
+  background: var(--sw-card);
+  color: var(--sw-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  vertical-align: middle;
+  letter-spacing: normal;
+}
+.swProjectSubtitle {
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 22px;
+  color: var(--sw-text-secondary);
+}
+.swSteps {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+.swStepChevron {
+  width: 12px;
+  height: 12px;
+}
+.swRoot .swStep {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  line-height: 18px;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.swRoot .swStep:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+.swStepNum {
+  font-family: var(--sw-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--sw-text-annotation);
+}
+.swStepLabel {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--sw-text-secondary);
+}
+.swRoot .swStep.isActive {
+  background: var(--sw-selected);
+  border-color: var(--sw-border-selected);
+}
+.swRoot .swStep.isActive:hover {
+  background: var(--sw-selected);
+}
+.swStep.isActive .swStepNum {
+  color: var(--sw-accent);
+}
+.swStep.isActive .swStepLabel {
+  color: var(--sw-text-primary);
+}
+
+/* 3. Three-column workspace grid */
+.swGrid {
+  display: grid;
+  grid-template-columns: 256px minmax(0, 1fr) 400px;
+  gap: 16px;
+  padding: 0 24px;
+  align-items: stretch;
+  width: 100%;
+}
+.swPanel {
+  min-height: 0;
+  min-width: 0;
+  background: var(--sw-panel);
+  border: 1px solid var(--sw-border-panel);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.swDivider {
+  height: 1px;
+  width: 100%;
+  background: var(--sw-border-panel);
+  flex: none;
+}
+
+/* Left column: hierarchy */
+.swHierarchy {
+  padding: 16px;
+  gap: 16px;
+}
+.swHierarchyHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.swHierarchyTitle {
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 24px;
+  color: var(--sw-text-primary);
+  white-space: nowrap;
+}
+.swHierarchyCount {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-text-annotation);
+  white-space: nowrap;
+}
+.swRoot .swAddGroupBtn {
+  height: 26px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--sw-control);
+  color: var(--sw-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  transition: background 0.12s ease;
+}
+.swRoot .swAddGroupBtn:hover {
+  background: #3d3d3d;
+}
+.swRoot .swSourceRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 0;
+  color: var(--sw-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+}
+.swRoot .swSourceRow:hover {
+  color: var(--sw-text-primary);
+}
+.swSourceChevron {
+  width: 14px;
+  height: 14px;
+  transition: transform 0.14s ease;
+}
+.swSourceChevron.isCollapsed {
+  transform: rotate(-90deg);
+}
+.swGroups {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.swGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-radius: 8px;
+  transition: opacity 0.12s ease, background 0.12s ease;
+}
+.swGroupHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 8px;
+  min-height: 20px;
+  border-radius: 6px;
+}
+.swGroupHeader[draggable='true'] {
+  cursor: grab;
+}
+.swGroupHeader[draggable='true']:active {
+  cursor: grabbing;
+}
+.swGroupTitle {
+  padding: 0;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-text-annotation);
+  white-space: pre;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.swGroupOrderActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  flex: none;
+}
+.swGroupHeader:hover .swGroupOrderActions,
+.swGroupHeader:focus-within .swGroupOrderActions {
+  opacity: 1;
+}
+.swRoot .swGroupOrderBtn {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-text-annotation);
+  white-space: nowrap;
+  border-radius: 4px;
+  transition: color 0.12s ease;
+}
+.swRoot .swGroupOrderBtn:hover,
+.swRoot .swGroupOrderBtn:focus-visible {
+  color: var(--sw-accent);
+}
+.swGroup.isDragging,
+.swRoot .swMaterialRow.isDragging {
+  opacity: 0.48;
+}
+.swGroup.isDropTarget,
+.swGroup.isMaterialDropTarget,
+.swEmptyGroupRow.isMaterialDropTarget {
+  outline: 1px dashed var(--sw-accent);
+  outline-offset: 2px;
+  background: rgba(96, 205, 161, 0.06);
+}
+.swEmptyGroupRow {
+  height: 40px;
+  padding: 0 8px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.swEmptyGroupInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.swEmptyGroupName {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.swEmptyGroupHint {
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-annotation);
+}
+.swRoot .swUndoGroupBtn {
+  min-width: 48px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-accent);
+  white-space: nowrap;
+  flex: none;
+  border-radius: 4px;
+}
+.swRoot .swUndoGroupBtn:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.swRoot .swMaterialRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.swRoot .swMaterialRow:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+.swRoot .swMaterialRow.isSelected {
+  background: var(--sw-selected);
+  border-color: var(--sw-border-selected);
+}
+.swRoot .swMaterialRow.isSelected:hover {
+  background: var(--sw-selected);
+}
+.swMaterialIcon {
+  width: 30px;
+  height: 30px;
+  padding: 6px;
+  border-radius: 8px;
+  background: var(--sw-card);
+  border: 1px solid var(--sw-border-panel);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.swMaterialIcon.isSelected {
+  background: var(--sw-selected);
+  border-color: var(--sw-border-selected);
+}
+.swCubeIcon {
+  width: 16px;
+  height: 16px;
+}
+.swMaterialMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.swMaterialName {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.swMaterialCode {
+  font-family: var(--sw-font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 14px;
+  color: var(--sw-text-annotation);
+}
+.swMaterialCode.isSelected {
+  color: var(--sw-accent);
+}
+.swMaterialQty {
+  font-family: var(--sw-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-text-secondary);
+  white-space: nowrap;
+  flex: none;
+}
+
+/* Center column: graph panel */
+.swGraphPanel {
+  padding: 20px;
+  gap: 16px;
+}
+.swGraphHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.swGraphTitle {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 28px;
+  color: var(--sw-text-primary);
+  white-space: nowrap;
+}
+.swGraphSource {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-secondary);
+  white-space: nowrap;
+}
+.swGraphCanvas {
+  position: relative;
+  width: 100%;
+  height: 414px;
+  border-radius: 12px;
+  border: 1px solid var(--sw-border-panel);
+  background-color: var(--sw-map);
+  background-image:
+    linear-gradient(to right, var(--sw-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--sw-grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+  background-position: 20px 0;
+  overflow: hidden;
+  flex: none;
+}
+.swGraphEdges {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.swEdgeBadgeLayer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.swRoot .swEdgeBadge {
+  position: absolute;
+  pointer-events: auto;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--sw-border-panel);
+  background: var(--sw-pending-bg);
+  color: var(--sw-pending-fg);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+  z-index: 2;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.swRoot .swEdgeBadge:hover,
+.swRoot .swEdgeBadge.isCandidate:hover {
+  border-color: var(--sw-pending-fg);
+  background: #352a1c;
+}
+.swRoot .swEdgeBadge.isConfirmed {
+  background: var(--sw-selected);
+  color: var(--sw-accent);
+  border-color: var(--sw-border-selected);
+}
+.swRoot .swEdgeBadge.isConfirmed:hover {
+  border-color: var(--sw-accent);
+  background: #20352d;
+}
+.swRoot .swGraphNode {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 2px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--sw-card);
+  border: 1px solid var(--sw-border-panel);
+  z-index: 3;
+  text-align: left;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.swRoot .swGraphNode:hover {
+  background: #202421;
+  border-color: #3c463f;
+}
+.swRoot .swGraphNode.isSelected {
+  background: var(--sw-selected);
+  border-color: var(--sw-border-selected);
+}
+.swRoot .swGraphNode.isSelected:hover {
+  background: var(--sw-selected);
+  border-color: var(--sw-accent);
+}
+.swNodeHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  font-size: 11px;
+  line-height: 16px;
+}
+.swNodeCode {
+  font-family: var(--sw-font-mono);
+  font-weight: 500;
+  color: var(--sw-accent);
+  white-space: nowrap;
+  flex: none;
+}
+.swNodeTag {
+  font-weight: 500;
+  color: var(--sw-text-annotation);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.swNodeTitle {
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 22px;
+  color: var(--sw-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.swNodeSub {
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
+  color: var(--sw-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.swGraphLegend {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 24px;
+}
+.swLegendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-secondary);
+  white-space: nowrap;
+}
+.swLegendDash,
+.swLegendSolid {
+  width: 20px;
+  height: 2px;
+}
+.swLegendSwatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--sw-selected);
+  border: 1px solid var(--sw-accent);
+  flex: none;
+}
+.swRoot .swLinkAction {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 24px;
+  color: var(--sw-accent);
+  white-space: nowrap;
+  border-radius: 4px;
+}
+.swRoot .swLinkAction:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.swAskCard {
+  margin-top: auto;
+  min-height: 98px;
+  padding: 18px;
+  border-radius: 9px;
+  background: var(--sw-card);
+  border: 1px solid var(--sw-border-panel);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.swAskCopy {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.swAskTitle {
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 24px;
+  color: var(--sw-text-primary);
+}
+.swAskDesc {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  color: var(--sw-text-muted-alt);
+}
+.swRoot .swMultiSelectBtn {
+  width: 132px;
+  height: 40px;
+  border-radius: 7px;
+  background: var(--sw-accent);
+  color: #0c2419;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  flex: none;
+  transition: filter 0.12s ease;
+}
+.swRoot .swMultiSelectBtn:hover {
+  background: var(--sw-accent);
+  filter: brightness(1.06);
+}
+
+/* Right column: material inspector */
+.swInspector {
+  padding: 20px;
+  gap: 12px;
+}
+.swInspectorHead {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.swInspectorTitleRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.swInspectorTitle {
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 24px;
+  color: var(--sw-text-primary);
+}
+.swInspectorCode {
+  font-family: var(--sw-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-accent);
+}
+.swInspectorName {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 32px;
+  color: var(--sw-text-primary);
+}
+.swInspectorMeta {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-secondary);
+  white-space: pre-wrap;
+}
+.swInspectorStatusWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.swStatusPills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.swStatusPill {
+  min-width: 124px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 11px;
+  background: var(--sw-control);
+  color: var(--sw-text-primary);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+.swPriceSource {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-secondary);
+}
+.swChecksSection {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.swChecksHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.swChecksTitle {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 20px;
+  color: var(--sw-text-primary);
+}
+.swChecksProgress {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-text-annotation);
+}
+.swRoot .swCheckRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 49px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--sw-card);
+  border: 1px solid var(--sw-border-panel);
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.swRoot .swCheckRow:hover {
+  background: #202421;
+  border-color: #3c463f;
+}
+.swRoot .swCheckRow.isActive {
+  background: var(--sw-selected);
+  border-color: var(--sw-border-selected);
+}
+.swRoot .swCheckRow.isActive:hover {
+  background: var(--sw-selected);
+}
+.swCheckCopy {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.swCheckTitle {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 19px;
+  color: var(--sw-text-primary);
+}
+.swCheckQuestion {
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
+  color: var(--sw-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.swCheckBadge {
+  padding: 2px 6px;
+  border-radius: 11px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  flex: none;
+}
+.swCheckBadge.isPending {
+  background: var(--sw-pending-bg);
+  color: var(--sw-pending-fg);
+}
+.swCheckBadge.isChecking {
+  background: #162620;
+  color: var(--sw-accent);
+  border: 1px solid rgba(96, 205, 161, 0.35);
+}
+.swCheckBadge.isConfirmed {
+  background: var(--sw-selected);
+  color: var(--sw-accent);
+}
+.swCheckBadge.isFailed {
+  background: #311a1a;
+  color: var(--sw-danger);
+}
+.swNotApplicable {
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-annotation);
+}
+.swEvidenceCard {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--sw-card);
+  border: 1px solid var(--sw-border-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.swEvidenceHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.swEvidenceTitle {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 20px;
+  color: var(--sw-text-primary);
+}
+.swEvidenceTag {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-accent);
+}
+.swEvidencePair,
+.swEvidenceNote {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-secondary);
+  white-space: pre-wrap;
+}
+.swNextCard {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--sw-selected);
+  border: 1px solid var(--sw-border-selected);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.swNextKicker {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-accent);
+}
+.swNextTitle {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 20px;
+  color: var(--sw-text-primary);
+}
+.swNextDesc {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-secondary);
+}
+.swInspectorEmpty {
+  font-size: 13px;
+  color: var(--sw-text-secondary);
+  padding: 24px 0;
+}
+
+/* ==========================================================================
+   W2 · Step 01 Import & Verification + Relation Modal
+   ========================================================================== */
+.swImportGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 400px;
+  gap: 16px;
+  padding: 0 24px;
+  align-items: stretch;
+  width: 100%;
+}
+.swImportMain {
+  padding: 16px;
+  gap: 24px;
+}
+.swImportCard {
+  position: relative;
+  background: var(--sw-card);
+  border: 1px solid var(--sw-border-panel);
+  border-radius: 8px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  transition: border-color 0.12s ease;
+}
+.swImportCard.isDragOver {
+  border-color: var(--sw-accent);
+}
+.swHiddenFileInput {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+  pointer-events: none;
+}
+.swImportCardHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.swDocIcon {
+  width: 16px;
+  height: 16px;
+}
+.swImportCardTitle {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 20px;
+  color: var(--sw-text-primary);
+}
+.swImportCardSub {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 19px;
+  color: var(--sw-text-secondary);
+}
+.swImportCardActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  width: 100%;
+}
+.swImportError {
+  background: #311a1a;
+  color: var(--sw-danger);
+  border: 1px solid #5c2b2b;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.swImportSummary {
+  display: flex;
+  flex-direction: column;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 24px;
+  color: var(--sw-text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.swImportSummaryLine {
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 24px;
+  color: var(--sw-text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.swRoot .swImportRawToggle {
+  align-self: flex-start;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--sw-accent);
+  border-radius: 4px;
+}
+.swRoot .swImportRawToggle:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.swRoot .swImportRawJson {
+  font-family: var(--sw-font-mono);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 20px;
+  color: var(--sw-text-secondary);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.swRoot .swPrimaryBtn,
+dialog.swRelationDialog .swPrimaryBtn {
+  min-width: 144px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 4px;
+  background: var(--sw-accent);
+  color: #0c2419;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 19px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+  flex: none;
+  align-self: flex-start;
+  transition: filter 0.12s ease;
+}
+.swRoot .swPrimaryBtn:hover,
+dialog.swRelationDialog .swPrimaryBtn:hover {
+  background: var(--sw-accent);
+  filter: brightness(1.06);
+}
+.swRoot .swSecondaryBtn,
+dialog.swRelationDialog .swSecondaryBtn {
+  min-width: 84px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 4px;
+  background: var(--sw-control);
+  border: 1px solid var(--sw-divider);
+  color: var(--sw-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 19px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+  flex: none;
+  align-self: flex-start;
+  transition: background 0.12s ease;
+}
+.swRoot .swSecondaryBtn:hover,
+dialog.swRelationDialog .swSecondaryBtn:hover {
+  background: #3d3d3d;
+}
+
+/* Right column: 导入后检查 */
+.swImportChecks {
+  padding: 20px;
+  gap: 12px;
+}
+.swCheckPanelTitle {
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 24px;
+  color: var(--sw-text-primary);
+}
+.swCheckOutline {
+  display: flex;
+  flex-direction: column;
+}
+.swCheckOutlineItem {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 30px;
+  color: var(--sw-text-secondary);
+  white-space: pre-wrap;
+}
+.swCheckHelper {
+  display: flex;
+  flex-direction: column;
+}
+.swCheckHelperLine {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 20px;
+  color: var(--sw-text-secondary);
+}
+.swCheckProgress {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 22px;
+  color: var(--sw-accent);
+  white-space: pre-wrap;
+}
+.swCheckMapping {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 22px;
+  color: var(--sw-text-secondary);
+  white-space: pre-wrap;
+}
+.swCheckCaption,
+.swCheckEmptyNote {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 20px;
+  color: var(--sw-text-secondary);
+}
+.swCheckHint {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-secondary);
+}
+.swCheckSummary {
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 22px;
+  color: var(--sw-text-primary);
+}
+.swCheckActions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 2px;
+}
+
+/* Shared candidate relation cards */
+.swRelationList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+.swRoot .swRelationChoice,
+dialog.swRelationDialog .swRelationChoice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 60px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--sw-card);
+  border: 1px solid var(--sw-border-panel);
+  text-align: left;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.swRoot .swRelationChoice:hover,
+dialog.swRelationDialog .swRelationChoice:hover {
+  background: #202421;
+  border-color: #3c463f;
+}
+.swRelationChoiceCopy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+.swRelationChoiceTitle {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 20px;
+  color: var(--sw-text-primary);
+}
+.swRelationChoicePair {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.swRelationChoiceState {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-accent);
+  white-space: nowrap;
+  flex: none;
+}
+
+/* Relation modal (.swRelationDialog) */
+dialog.swRelationDialog {
+  width: min(408px, calc(100vw - 32px));
+  max-width: none;
+  background: var(--sw-panel);
+  color: var(--sw-text-primary);
+  border: 1px solid var(--sw-border-panel);
+  border-radius: 12px;
+  padding: 24px;
+  margin: auto;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  font-family: var(--sw-font-sans);
+  font-variant-numeric: tabular-nums;
+  color-scheme: dark;
+}
+dialog.swRelationDialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+dialog.swRelationDialog > * + * {
+  margin-top: 0;
+}
+dialog.swRelationDialog::backdrop {
+  background: rgba(0, 0, 0, 0.65);
+}
+dialog.swRelationDialog *,
+dialog.swRelationDialog *::before,
+dialog.swRelationDialog *::after {
+  box-sizing: border-box;
+}
+dialog.swRelationDialog h2,
+dialog.swRelationDialog p {
+  margin: 0;
+}
+dialog.swRelationDialog button {
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font-family: inherit;
+  font-weight: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+dialog.swRelationDialog button:hover {
+  background: transparent;
+}
+dialog.swRelationDialog button:focus-visible {
+  outline: 2px solid var(--sw-accent);
+  outline-offset: 2px;
+}
+.swRelationDialogTitle {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 28px;
+  color: var(--sw-text-primary);
+}
+.swRelationDialogSub {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  color: var(--sw-text-secondary);
+}
+.swRelationDialogEmpty {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  color: var(--sw-text-secondary);
+}
+.swRelationDialogHint {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-secondary);
+}
+.swRelationDialogFooter {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+/* ==========================================================================
+   W3 · Add Group Modal (.swGroupDialog)
+   ========================================================================== */
+dialog.swGroupDialog {
+  width: min(506px, calc(100vw - 32px));
+  max-width: none;
+  background: var(--sw-panel);
+  color: var(--sw-text-primary);
+  border: 1px solid var(--sw-border-panel);
+  border-radius: 12px;
+  padding: 28px 36px;
+  margin: auto;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  font-family: var(--sw-font-sans);
+  font-variant-numeric: tabular-nums;
+  color-scheme: dark;
+}
+dialog.swGroupDialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+dialog.swGroupDialog > * + * {
+  margin-top: 0;
+}
+dialog.swGroupDialog::backdrop {
+  background: rgba(0, 0, 0, 0.65);
+}
+dialog.swGroupDialog *,
+dialog.swGroupDialog *::before,
+dialog.swGroupDialog *::after {
+  box-sizing: border-box;
+}
+dialog.swGroupDialog h2,
+dialog.swGroupDialog p {
+  margin: 0;
+}
+dialog.swGroupDialog button {
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font-family: inherit;
+  font-weight: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+dialog.swGroupDialog button:hover {
+  background: transparent;
+}
+dialog.swGroupDialog button:focus-visible {
+  outline: 2px solid var(--sw-accent);
+  outline-offset: 2px;
+}
+.swGroupDialogTitle {
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 28px;
+  color: var(--sw-text-primary);
+}
+.swGroupField {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.swGroupLabel {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 28px;
+  color: var(--sw-text-primary);
+}
+.swGroupInputWrap {
+  height: 41px;
+  border-radius: 6px;
+  background: var(--sw-control);
+  padding: 0 14px 0 17px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid transparent;
+  transition: border-color 0.12s ease;
+}
+.swGroupInputWrap:focus-within {
+  border-color: var(--sw-accent);
+}
+dialog.swGroupDialog .swGroupInput {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 28px;
+  color: var(--sw-text-primary);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  margin: 0;
+  outline: none;
+}
+dialog.swGroupDialog .swGroupSuggestBtn {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-accent);
+  white-space: nowrap;
+  flex: none;
+  border-radius: 4px;
+}
+dialog.swGroupDialog .swGroupSuggestBtn:hover {
+  background: transparent;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.swGroupDialogError {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-danger);
+}
+.swGroupDialogFooter {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 22px;
+  margin-top: 8px;
+}
+dialog.swGroupDialog .swGroupCancelBtn {
+  width: 87px;
+  height: 39px;
+  border-radius: 6px;
+  background: var(--sw-control);
+  color: var(--sw-text-primary);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+  transition: background 0.12s ease;
+}
+dialog.swGroupDialog .swGroupCancelBtn:hover {
+  background: #3d3d3d;
+}
+dialog.swGroupDialog .swGroupSubmitBtn {
+  width: 87px;
+  height: 39px;
+  border-radius: 6px;
+  background: var(--sw-accent);
+  color: #0c2419;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+  transition: filter 0.12s ease;
+}
+dialog.swGroupDialog .swGroupSubmitBtn:hover {
+  background: var(--sw-accent);
+  filter: brightness(1.06);
+}
+
+/* ==========================================================================
+   W4 · Step 03 Itemized Checks & Evidence Actions
+   ========================================================================== */
+.swInspectPanel {
+  padding: 20px;
+  gap: 16px;
+}
+.swInspectHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.swInspectTitle {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 28px;
+  color: var(--sw-text-primary);
+}
+.swInspectSubtitle {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  color: var(--sw-text-secondary);
+}
+.swInspectChecksSection {
+  gap: 8px;
+}
+.swInspectEmpty {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  color: var(--sw-text-secondary);
+  padding: 12px 0;
+}
+.swCheckStatusSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+}
+.swCheckStatusTitle {
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 26px;
+  color: var(--sw-text-primary);
+}
+.swCheckStatusRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.swRoot .swCheckStatusBtn {
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 26px;
+  color: var(--sw-text-secondary);
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+.swRoot .swCheckStatusBtn:hover {
+  color: var(--sw-text-primary);
+}
+.swRoot .swCheckStatusBtn.isActive.isPending {
+  background: var(--sw-pending-bg);
+  color: var(--sw-pending-fg);
+}
+.swRoot .swCheckStatusBtn.isActive.isChecking {
+  background: #162620;
+  color: var(--sw-accent);
+  border-color: rgba(96, 205, 161, 0.35);
+}
+.swRoot .swCheckStatusBtn.isActive.isConfirmed {
+  background: var(--sw-selected);
+  color: var(--sw-accent);
+  border-color: var(--sw-border-selected);
+}
+.swRoot .swCheckStatusBtn.isActive.isFailed {
+  background: #311a1a;
+  color: var(--sw-danger);
+  border-color: rgba(248, 113, 113, 0.35);
+}
+.swCheckStatusSep {
+  font-size: 16px;
+  line-height: 26px;
+  color: var(--sw-text-annotation);
+  user-select: none;
+}
+.swInspectActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.swRoot .swInspectConfirmBtn {
+  min-width: 96px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 6px;
+  background: var(--sw-accent);
+  color: #0c2419;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 19px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+  transition: filter 0.12s ease;
+}
+.swRoot .swInspectConfirmBtn:hover {
+  background: var(--sw-accent);
+  filter: brightness(1.06);
+}
+.swRoot .swInspectSkipBtn {
+  min-width: 84px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 6px;
+  background: var(--sw-control);
+  border: 1px solid var(--sw-divider);
+  color: var(--sw-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 19px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+  transition: background 0.12s ease;
+}
+.swRoot .swInspectSkipBtn:hover {
+  background: #3d3d3d;
+}
+.swRoot .swInspectFlagBtn {
+  min-width: 84px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 6px;
+  background: var(--sw-card);
+  border: 1px solid var(--sw-border-panel);
+  color: var(--sw-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 19px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.swRoot .swInspectFlagBtn:hover {
+  background: #202421;
+  border-color: #3c463f;
+}
+
+/* ==========================================================================
+   W5 · Step 02 Multi-Select & Agent Relation Analysis
+   ========================================================================== */
+.swRoot .swMaterialRow.isMulti {
+  background: var(--sw-panel);
+  border-color: transparent;
+}
+.swRoot .swMaterialRow.isMulti:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+.swRoot .swMaterialRow.isMulti.isSelected {
+  background: var(--sw-selected);
+  border-color: var(--sw-border-selected);
+}
+.swRoot .swMaterialRow.isMulti .swMaterialCode {
+  color: var(--sw-text-muted-alt);
+}
+.swRoot .swMaterialRow.isMulti.isSelected .swMaterialCode {
+  color: var(--sw-accent);
+}
+.swRoot .swMaterialRow.isMulti .swMaterialQty {
+  color: var(--sw-text-muted-alt);
+}
+.swMaterialCheckbox {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  background: var(--sw-card);
+  border: 1px solid #6b766f;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.swMaterialCheckbox.isChecked {
+  background: var(--sw-accent);
+  border-color: var(--sw-accent);
+}
+.swCheckmarkIcon {
+  width: 12px;
+  height: 12px;
+}
+
+.swGraphHeaderRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+.swMultiModeBadge {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  background: var(--sw-selected);
+  border: 1px solid var(--sw-border-selected);
+  color: var(--sw-accent);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+.swRoot .swGraphNode.isMultiSelected {
+  background: var(--sw-selected);
+  border: 2px solid var(--sw-border-selected);
+}
+.swRoot .swGraphNode.isMultiSelected:hover {
+  background: var(--sw-selected);
+  border-color: var(--sw-accent);
+}
+.swEdgePath.isDimmed {
+  opacity: 0.24;
+}
+.swRoot .swEdgeBadge.isDimmed {
+  opacity: 0.68;
+}
+.swEdgePath.isHighlighted,
+.swRoot .swEdgeBadge.isHighlighted {
+  opacity: 1;
+}
+.swGraphAgentPill {
+  min-width: 112px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  background: var(--sw-selected);
+  border: 1px solid var(--sw-border-selected);
+  color: var(--sw-accent);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.swGraphUnknownPill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  background: var(--sw-card);
+  border: 1px solid var(--sw-border-panel);
+  color: var(--sw-pending-fg);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.swAskTitle.isMultiSelect {
+  color: var(--sw-accent);
+}
+.swRoot .swExitMultiBtn {
+  width: 132px;
+  height: 40px;
+  border-radius: 7px;
+  background: var(--sw-selected);
+  border: 1px solid var(--sw-border-selected);
+  color: var(--sw-accent);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+  flex: none;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.swRoot .swExitMultiBtn:hover {
+  background: #20352d;
+  border-color: var(--sw-accent);
+}
+
+.swMultiPanel {
+  gap: 14px;
+}
+.swMultiPanelHead {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.swMultiPanelTitleRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.swMultiPanelTitle {
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 26px;
+  color: var(--sw-text-primary);
+}
+.swRoot .swClearMultiBtn {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-text-annotation);
+  white-space: nowrap;
+  border-radius: 4px;
+  transition: color 0.12s ease;
+}
+.swRoot .swClearMultiBtn:hover {
+  color: var(--sw-accent);
+}
+.swMultiPanelSub {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  color: var(--sw-text-muted-alt);
+}
+.swMultiSelectedList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.swMultiEmpty {
+  min-height: 52px;
+  padding: 0 13px;
+  border-radius: 8px;
+  background: var(--sw-card);
+  border: 1px solid var(--sw-border-panel);
+  color: var(--sw-text-muted-alt);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  display: flex;
+  align-items: center;
+}
+.swMultiChip {
+  min-height: 50px;
+  padding: 0 13px;
+  border-radius: 8px;
+  background: var(--sw-selected);
+  border: 1px solid var(--sw-border-selected);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+.swMultiChipCode {
+  font-family: var(--sw-font-mono);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--sw-accent);
+  min-width: 54px;
+  flex: none;
+}
+.swMultiChipName {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--sw-text-primary);
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.swRoot .swMultiChipRemove {
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--sw-accent);
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  border-radius: 4px;
+}
+.swRoot .swMultiChipRemove:hover {
+  background: rgba(96, 205, 161, 0.12);
+}
+.swAskSection {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.swAskHint {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-muted-alt);
+}
+.swAskHint.isUnavailable {
+  color: var(--sw-danger);
+}
+.swRoot .swAskSubmitBtn {
+  width: 100%;
+  min-height: 46px;
+  padding: 0 16px;
+  border-radius: 8px;
+  background: var(--sw-accent);
+  border: 1px solid var(--sw-accent);
+  color: #0c2419;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  transition: filter 0.12s ease;
+}
+.swRoot .swAskSubmitBtn:hover:not(:disabled) {
+  background: var(--sw-accent);
+  filter: brightness(1.06);
+}
+.swRoot .swAskSubmitBtn:disabled {
+  background: var(--sw-card);
+  border-color: var(--sw-border-panel);
+  color: #929e98;
+  cursor: not-allowed;
+  opacity: 1;
+}
+.swAskSubmitArrow {
+  font-size: 16px;
+  line-height: 20px;
+  flex: none;
+}
+.swAgentReplyCard {
+  padding: 16px;
+  border-radius: 10px;
+  background: var(--sw-card);
+  border: 1px solid var(--sw-border-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.swAgentReplyHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.swAgentReplyTitle {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 20px;
+  color: var(--sw-accent);
+}
+.swAgentReplySource {
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  background: var(--sw-pending-bg);
+  color: var(--sw-pending-fg);
+}
+.swAgentReplySource.is-user_confirmed,
+.swAgentReplySource.is-agent_verified {
+  background: var(--sw-selected);
+  color: var(--sw-accent);
+  border: 1px solid var(--sw-border-selected);
+}
+.swAgentReplyCard.isError .swAgentReplyTitle {
+  color: var(--sw-danger);
+}
+.swAgentReplyBody {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 22px;
+  color: var(--sw-text-primary);
+  white-space: pre-wrap;
+}
+.swAgentReplyNote {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--sw-text-muted-alt);
+}
+
+@media (max-width: 1279px) {
+  .swGrid {
+    grid-template-columns: 236px minmax(0, 1fr) 360px;
+  }
+}
+@media (max-width: 1199px) {
+  .swRoot .swGraphNode {
+    padding: 10px;
+  }
+  .swNodeHead {
+    gap: 4px;
+  }
+  .swGraphUnknownPill {
+    height: 24px;
+    padding: 0 6px;
+    font-size: 11px;
+    line-height: 16px;
+  }
+}
+@media (max-width: 959px) {
+  .swOverview {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .swGrid,
+  .swImportGrid {
+    grid-template-columns: 1fr;
+  }
+  .swPanel {
+    min-height: 0;
+  }
+}
+
+.swGrid, .swImportGrid {
+  flex: 1;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+}
+.swGroups, .swImportChecks .swRelationList, .swCheckMapping,
+.swInspector, .swInspectPanel, .swImportMain, .swPreviewRows.isLong {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.swGroups > *, .swImportChecks .swRelationList > *, .swImportMain > *,
+.swInspector > *, .swCheckActions, .swGraphHeader, .swGraphLegend, .swAskCard {
+  flex: none;
+}
+.swImportChecks .swRelationList, .swCheckMapping { flex: 1; }
+.swCheckActions { margin-top: auto; }
+.swGraphViewport {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: 12px;
+}
+.swGraphCanvas { min-width: 660px; min-height: 100%; }
+.swGraphHeader, .swGraphLegend, .swImportCardActions, .swAskCard { flex-wrap: wrap; }
+.swGraphHeader { gap: 8px; }
+.swGraphHeaderRight { margin-left: auto; }
+.swRoot .swStatusPill {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  height: auto;
+  min-height: 26px;
+}
+.swRoot .swMovePart, .swRoot .swQuestion {
+  width: 100%;
+  background: var(--sw-card);
+  color: var(--sw-text-primary);
+  border: 1px solid var(--sw-border-panel);
+  border-radius: 6px;
+  padding: 8px;
+  font: inherit;
+  font-size: 14px;
+  margin-top: 4px;
+}
+.swRoot .swCheckStatusRow { gap: 4px; flex-wrap: wrap; }
+.swRoot .swCheckStatusBtn { padding: 5px 8px; border-radius: 6px; }
+.swRoot .swCheckStatusBtn.isActive { background: var(--sw-selected); }
+.swRoot .swTopBar { justify-content: flex-end; gap: 14px; }
+.swBrandGroup { margin-right: auto; }
+.swSession, .swAnswerGroup small { color: var(--sw-text-secondary); font-size: 12px; }
+.swAnswerGroup { display: grid; gap: 4px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.swAnswerGroup h4 { color: var(--sw-accent); }
+.swAnswerGroup[data-kind="candidate"] h4 { color: var(--sw-pending-fg); }
+.swAgentReplyCard > :not(.swEvidenceNote) + .swEvidenceNote { border-top: 1px solid var(--sw-divider); padding-top: 10px; }
+.swGrid[inert], .swImportGrid[inert] { opacity: 0.45; }
+.swCompare { font-size: 13px; overflow: auto; max-height: 52vh; padding: 12px 24px; }
+.swCompare summary { cursor: pointer; color: var(--sw-accent); background: var(--sw-card); border-radius: 6px; }
+.swConflict > summary { color: var(--sw-pending-fg); border: 1px solid var(--sw-pending-fg); background: var(--sw-pending-bg); }
+.swCompare .muted { color: var(--sw-text-secondary); }
+.swCompare pre { color: var(--sw-text-primary); }
+.swCompare pre { white-space: pre-wrap; max-height: 140px; overflow: auto; }
+.swImportSummary { max-height: calc(7 * 24px + 8px); overflow: auto; }
+.swPreviewRows.isLong { max-height: calc(6 * 24px + 8px); padding-block: 4px; }
+.swImportMain { gap: 14px; }
+.swImportMain > .swLinkAction { align-self: flex-start; }
+.swImportMain > [data-action="confirm-import"] { position: sticky; bottom: 0; }
+.swRoot .swAgentReplyCard { overflow-wrap: anywhere; }
+@media (max-width: 1279px) {
+  .swGraphPanel, .swInspector, .swInspectPanel { gap: 10px; padding: 14px; }
+  .swGraphTitle { font-size: 17px; }
+  .swRoot .swAskCard { gap: 6px; padding: 10px; }
+  .swGraphLegend { gap: 8px; }
+  .swRoot .swTopBar { gap: 10px; padding: 0 18px; }
+}
+.swRoot .langSwitch { border-color: var(--sw-border-panel); }
+.swRoot .langBtn { color: var(--sw-text-secondary); padding: 5px 9px; }
+.swRoot .langBtn.active { background: var(--sw-card); color: var(--sw-accent); }
+@media (max-width: 1279px) {
+  .swGraphCanvas { min-width: 248px; }
+  .swRoot .swGraphNode { max-width: none; }
+}
+.swDifference {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+.swCompare details { margin-bottom: 10px; }

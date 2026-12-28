@@ -1,3 +1,4 @@
+import { profile } from '../shared/profile.ts'
 import {
   afterWrite,
   type Mutation,
@@ -26,7 +27,7 @@ type Frame = {
 }
 export const frame = (globalThis as unknown as Window & { orca?: Frame }).orca!
 export async function external(url: string) {
-  if (new URL(url).origin !== 'https://thingweave.com' || !frame.host.has('shell.openExternal')) return false
+  if (new URL(url).origin !== profile.origin || !frame.host.has('shell.openExternal')) return false
   return (await frame.shell?.openExternal(url).catch(() => null))?.opened ?? false
 }
 export function subscribe(

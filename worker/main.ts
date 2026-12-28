@@ -46,7 +46,13 @@ export default async function activate(api: Host) {
     serial,
   )
   const studio = engine(api, auth, mcp(send, auth.authorize), send)
+  const analyses = new Map<string, AbortController>()
+  function cancelAll() {
+    for (const controller of analyses.values()) controller.abort('cancelled')
+    analyses.clear()
+  }
   stop = async () => {
+    cancelAll()
     studio.close()
     auth.close()
     await auth.flushPersist(2500)
@@ -76,7 +82,7 @@ export default async function activate(api: Host) {
       if (name !== 'studio.snapshot') studio.notify()
       throw new Error(
         error instanceof Error &&
-          (error.message === 'pilot_capacity_limit' || error.message === 'proposal_stale')
+        (error.message === 'pilot_capacity_limit' || error.message === 'proposal_stale')
           ? error.message
           : 'Studio request failed',
       )
@@ -98,6 +104,7 @@ export default async function activate(api: Host) {
   })
   handle('auth.signOut', async () => {
     try {
+      cancelAll()
       await auth.logout()
     } finally {
       await studio.clear()
@@ -123,6 +130,29 @@ export default async function activate(api: Host) {
   handle('projects.refresh', () => studio.refresh(true))
   handle('project.create', studio.create)
   handleRead('project.get', (v) => studio.detail(v.id, v.locale, v.snapshot))
+  handle('workbench.save', studio.saveWorkbench)
+  handleRead('workbench.cancel', async ({ requestId }) => {
+    const controller = analyses.get(requestId)
+    controller?.abort('cancelled')
+    return { cancelled: Boolean(controller) }
+  })
+  handleRead('workbench.analyzeRelations', async (input) => {
+    const { requestId, timeoutMs } = input
+    const controller = new AbortController()
+    analyses.get(requestId)?.abort('cancelled')
+    analyses.set(requestId, controller)
+    const timer = setTimeout(() => controller.abort('timeout'), timeoutMs)
+    try {
+      const { signal } = controller
+      const stopped = new Promise<{ error: 'timeout' | 'cancelled' }>((resolve) =>
+        signal.addEventListener('abort', () => resolve({ error: signal.reason }), { once: true }),
+      )
+      return await Promise.race([studio.analyze(input, signal), stopped])
+    } finally {
+      clearTimeout(timer)
+      if (analyses.get(requestId) === controller) analyses.delete(requestId)
+    }
+  })
   handleRead('project.history', (v) => studio.history(v.id))
   handle('project.patch', studio.patch)
   handle('project.estimateBom', studio.patch)

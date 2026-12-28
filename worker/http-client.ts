@@ -1,4 +1,5 @@
-export const origin = 'https://thingweave.com'
+import { profile } from '../shared/profile.ts'
+export const origin = profile.origin
 export class Failure extends Error {
   status: number
   constructor(status: number, code = 'request_failed') {
@@ -44,10 +45,10 @@ export function createThingWeaveClient({
     const controller = new AbortController()
     const timeoutMs =
       path === '/api/plugin-release/orca'
-        ? (timeouts.release ?? 3000)
+        ? (timeouts.release ?? profile.timeouts.release)
         : path === '/oauth/studio-handoff/poll'
-          ? (timeouts.poll ?? 6000)
-          : (timeouts.default ?? 15000)
+          ? (timeouts.poll ?? profile.timeouts.poll)
+          : (timeouts.default ?? profile.timeouts.default)
     let rejectAbort!: () => void
     const aborted = new Promise<never>((_, reject) => {
       rejectAbort = () => reject(new Failure(503))
@@ -59,8 +60,10 @@ export function createThingWeaveClient({
     const timer = setTimeout(onAbort, timeoutMs)
     timer.unref?.()
     if (signal) {
-      if (signal.aborted) onAbort()
-      else signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) {
+        clearTimeout(timer)
+        throw new Failure(503, 'cancelled')
+      } else signal.addEventListener('abort', onAbort, { once: true })
     }
     let response: Response
     let rawText: string
@@ -78,7 +81,10 @@ export function createThingWeaveClient({
       textPromise.catch(() => {})
       rawText = await Promise.race([textPromise, aborted])
     } catch {
-      throw new Failure(503)
+      throw new Failure(
+        503,
+        signal?.aborted ? 'cancelled' : controller.signal.aborted ? 'timeout' : undefined,
+      )
     } finally {
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
@@ -116,6 +122,8 @@ export function createThingWeaveClient({
         : path === '/oauth/register'
           ? response.status === 200 || response.status === 201
           : response.status === 200
+    if (response.status === 403 && data?.required_scope === 'project:write')
+      throw new Failure(403, 'missing_project_write_scope')
     if (!statusOk || !data) throw new Failure(response.ok ? 502 : response.status, safeErrorCode)
     return data as T
   }
@@ -123,7 +131,29 @@ export function createThingWeaveClient({
 }
 export type Send = ReturnType<typeof createThingWeaveClient>
 export function mcp(send: Send, authorize: <T>(request: (access: string) => Promise<T>) => Promise<T>) {
-  return async function call<T>(name: string, args: object = {}, guest = false): Promise<T> {
+  async function capabilities() {
+    type Tool = { name: string; inputSchema?: { properties?: Record<string, unknown> } }
+    const response = await authorize((access) =>
+      send<{ result: { tools: Tool[] } }>(
+        '/mcp',
+        {
+          jsonrpc: '2.0',
+          id: crypto.randomUUID(),
+          method: 'tools/list',
+          params: {},
+        },
+        access,
+      ),
+    )
+    const tools = new Map(response.result.tools.map((tool) => [tool.name, tool]))
+    const fields = tools.get('localize_hardware_bom')?.inputSchema?.properties ?? {}
+    return {
+      save: tools.has('workbench_save'),
+      analyze: tools.has('workbench_analyze_relations'),
+      conditionalBom: 'expected_version' in fields && 'expected_snapshot_seq' in fields,
+    }
+  }
+  async function call<T>(name: string, args: object = {}, guest = false, signal?: AbortSignal): Promise<T> {
     const request = {
       jsonrpc: '2.0',
       id: crypto.randomUUID(),
@@ -133,7 +163,7 @@ export function mcp(send: Send, authorize: <T>(request: (access: string) => Prom
     type Rpc = { result?: { structuredContent: T; isError?: boolean; content: { text: string }[] } }
     const { result } = guest
       ? await send<Rpc>('/mcp/public', request)
-      : await authorize((access) => send<Rpc>('/mcp', request, access))
+      : await authorize((access) => send<Rpc>('/mcp', request, access, signal))
     if (result?.isError) {
       const info = JSON.parse(result.content[0].text)
       throw new Failure(
@@ -145,6 +175,7 @@ export function mcp(send: Send, authorize: <T>(request: (access: string) => Prom
           'connection_expired_during_read',
           'connection_revoked_rebind_blocked',
           'summary_write_forbidden',
+          'missing_project_write_scope',
         ].includes(info.code)
           ? info.code
           : undefined,
@@ -153,4 +184,5 @@ export function mcp(send: Send, authorize: <T>(request: (access: string) => Prom
     if (!result?.structuredContent) throw new Failure(502)
     return result.structuredContent
   }
+  return Object.assign(call, { capabilities })
 }

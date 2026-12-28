@@ -1,3 +1,4 @@
+import { profile } from '../shared/profile.ts'
 import {
   blank,
   agents,
@@ -40,6 +41,64 @@ import {
   renderProposalBar,
   renderProposalDiffBody,
 } from './sop-progress.ts'
+import {
+  advanceImportCheckStage,
+  applyCommittedWorkbenchData,
+  assignMaterialToGroup,
+  buildWorkbenchFromDetail,
+  clearMultiSelect,
+  closeGroupModal,
+  closeRelationModal,
+  commitImportRelations,
+  confirmImportAndStartChecks,
+  cycleGroupSuggestion,
+  createInitialWorkbenchState,
+  enterMultiSelect,
+  exitMultiSelect,
+  getMaterialIdentityKey,
+  invalidateStaleCloudOverrides,
+  moveGroup,
+  normalizeWorkbenchPayload,
+  openGroupModal,
+  openRelationModal,
+  parseCsvImport,
+  parseSystemModelJson,
+  previewImportSource,
+  reconcileWorkbenchState,
+  removeMultiSelectMaterial,
+  reorderGroup,
+  saveRelationModal,
+  selectMaterial,
+  selectMaterialCheck,
+  selectWorkbenchStep,
+  setCheckStatus,
+  setGroupModalName,
+  setImportError,
+  skipActiveCheck,
+  skipImportChecks,
+  submitGroupModal,
+  synthesizeSelectedRelationAnalysis,
+  toggleDraftRelation,
+  toggleModalRelation,
+  toggleMultiSelectMaterial,
+  toggleRawSource,
+  undoNewGroup,
+  type SystemWorkbenchData,
+  type SystemWorkbenchState,
+  type WorkbenchRelationAnalysisAdapter,
+} from '../shared/workbench-model.ts'
+import {
+  createGroupDialogElement,
+  createRelationDialogElement,
+  renderSystemWorkbench,
+  syncGroupDialogContent,
+  syncRelationDialogContent,
+  type GroupDialogCallbacks,
+  type RelationDialogCallbacks,
+} from './system-workbench.ts'
+import { changeSummary, changesFor, checkedAnalysis, relationInput, versionOf, type WorkbenchDraft } from '../shared/workbench-service.ts'
+import { createEnvironmentalSamplerPayload } from '../shared/workbench-sample.ts'
+
 function panelLocale(snapshot?: Snapshot) {
   return resolveLocale({
     savedLocale: snapshot?.savedLocale,
@@ -58,6 +117,219 @@ const t = (key: Key, args?: Record<string, string | number>) => translate(locale
 const root = document.querySelector<HTMLElement>('#studio')!
 const rpc = frame.plugin.request.bind(frame.plugin)
 const editors = new Map<string, Editor>()
+const workbenchStates = new Map<string, SystemWorkbenchState>()
+const drafts = new Map<string, WorkbenchDraft>()
+const contexts = new Map<string, string>()
+const requests = new Map<string, string>()
+let sampling = false
+const askSequences = new Map<string, number>()
+let nextAskSeq = 0
+let importReadSeq = 0
+function getAskSeq(projectId: string): number {
+  return askSequences.get(projectId) ?? 0
+}
+function bumpAskSeq(projectId: string): number {
+  const requestId = requests.get(projectId)
+  if (requestId) {
+    requests.delete(projectId)
+    void rpc('workbench.cancel', { requestId }).catch(() => {})
+  }
+  const next = ++nextAskSeq
+  askSequences.set(projectId, next)
+  return next
+}
+function leaveWorkbench(projectId: string) {
+  if (sampling) {
+    sampling = false
+    workbenchStates.delete('sample-env-sampler')
+    importReadSeq++
+  }
+  const prev = workbenchStates.get(projectId)
+  if (!prev?.multiSelectActive) return
+  bumpAskSeq(projectId)
+  workbenchStates.set(projectId, exitMultiSelect(prev))
+}
+function clearAskBusyState(projectId: string) {
+  if (!projectId) return
+  const prev = workbenchStates.get(projectId)
+  if (prev?.agentAnalysisBusy) {
+    workbenchStates.set(projectId, { ...prev, agentAnalysisBusy: false })
+  }
+}
+const relationAnalysisAdapter: WorkbenchRelationAnalysisAdapter = async ({
+  data,
+  selectedMaterialIds,
+  locale: queryLocale,
+}) => synthesizeSelectedRelationAnalysis(data, selectedMaterialIds, queryLocale)
+let relationDialog: HTMLDialogElement | null = null
+let relationDialogProjectId = ''
+function destroyRelationDialog() {
+  if (relationDialog) {
+    if (relationDialog.open) relationDialog.close()
+    relationDialog.remove()
+    relationDialog = null
+  }
+  relationDialogProjectId = ''
+}
+let groupDialog: HTMLDialogElement | null = null
+let groupDialogProjectId = ''
+function destroyGroupDialog() {
+  if (groupDialog) {
+    if (groupDialog.open) groupDialog.close()
+    groupDialog.remove()
+    groupDialog = null
+  }
+  groupDialogProjectId = ''
+}
+function syncGroupDialog(
+  projectId: string,
+  wbData: SystemWorkbenchData,
+  wbState: SystemWorkbenchState,
+) {
+  if (!wbState.groupModalOpen) {
+    destroyGroupDialog()
+    return
+  }
+  if (groupDialog && groupDialogProjectId !== projectId) {
+    destroyGroupDialog()
+  }
+  const isOpening = !groupDialog || !groupDialog.open
+  if (!groupDialog) {
+    groupDialog = createGroupDialogElement(locale)
+    groupDialogProjectId = projectId
+    groupDialog.addEventListener('cancel', (e) => {
+      e.preventDefault()
+      const latest = workbenchStates.get(projectId)
+      if (latest) workbenchStates.set(projectId, closeGroupModal(latest))
+      destroyGroupDialog()
+      draw()
+    })
+    groupDialog.addEventListener('click', (e) => {
+      if (e.target === groupDialog) {
+        const latest = workbenchStates.get(projectId)
+        if (latest) workbenchStates.set(projectId, closeGroupModal(latest))
+        destroyGroupDialog()
+        draw()
+      }
+    })
+    document.body.append(groupDialog)
+  }
+  const modalCallbacks: GroupDialogCallbacks = {
+    onInputName: (name) => {
+      const latest = workbenchStates.get(projectId) ?? wbState
+      workbenchStates.set(projectId, setGroupModalName(latest, name))
+    },
+    onCycleSuggestion: () => {
+      const latest = workbenchStates.get(projectId) ?? wbState
+      const nextState = cycleGroupSuggestion(latest, wbData, locale)
+      workbenchStates.set(projectId, nextState)
+      if (groupDialog) {
+        syncGroupDialogContent(groupDialog, nextState, locale, modalCallbacks, { syncInput: true })
+        groupDialog.querySelector<HTMLInputElement>('.swGroupInput')?.focus()
+      }
+    },
+    onSubmit: () => {
+      const latest = workbenchStates.get(projectId) ?? wbState
+      const nextState = submitGroupModal(latest, wbData, locale)
+      workbenchStates.set(projectId, nextState)
+      if (nextState.groupModalOpen) {
+        if (groupDialog) {
+          syncGroupDialogContent(groupDialog, nextState, locale, modalCallbacks)
+          groupDialog.querySelector<HTMLInputElement>('.swGroupInput')?.focus()
+        }
+        return
+      }
+      destroyGroupDialog()
+      draw()
+    },
+    onClose: () => {
+      const latest = workbenchStates.get(projectId) ?? wbState
+      workbenchStates.set(projectId, closeGroupModal(latest))
+      destroyGroupDialog()
+      draw()
+    },
+  }
+  syncGroupDialogContent(groupDialog, wbState, locale, modalCallbacks, { syncInput: isOpening })
+  if (!groupDialog.open) {
+    groupDialog.showModal()
+    const input = groupDialog.querySelector<HTMLInputElement>('.swGroupInput')
+    if (input) {
+      input.focus()
+      input.select()
+    }
+  }
+}
+function persistImportedMaterials(materialsText: string) {
+  const d = current()
+  if (!d || !writable() || d.conflict || state.sync.kind === 'conflict') return
+  if (materialsText.trim() === d.fields.materials.trim()) return
+  d.fields.materials = materialsText
+  d.dirtyFields.add('materials')
+  const captured = d.base.capabilities?.conditionalBom ? mutation(d, { materials: materialsText }) : undefined
+  run(() => save(d, true, captured))
+}
+function syncRelationDialog(
+  projectId: string,
+  wbData: SystemWorkbenchData,
+  wbState: SystemWorkbenchState,
+) {
+  if (!wbState.relationModalOpen) {
+    destroyRelationDialog()
+    return
+  }
+  if (relationDialog && relationDialogProjectId !== projectId) {
+    destroyRelationDialog()
+  }
+  if (!relationDialog) {
+    relationDialog = createRelationDialogElement(locale)
+    relationDialogProjectId = projectId
+    relationDialog.addEventListener('cancel', (e) => {
+      e.preventDefault()
+      const latest = workbenchStates.get(projectId)
+      if (latest) workbenchStates.set(projectId, closeRelationModal(latest))
+      destroyRelationDialog()
+      draw()
+    })
+    relationDialog.addEventListener('click', (e) => {
+      if (e.target === relationDialog) {
+        const latest = workbenchStates.get(projectId)
+        if (latest) workbenchStates.set(projectId, closeRelationModal(latest))
+        destroyRelationDialog()
+        draw()
+      }
+    })
+    document.body.append(relationDialog)
+  }
+  const modalCallbacks: RelationDialogCallbacks = {
+    onToggleModalRelation: (relationId) => {
+      const latest = workbenchStates.get(projectId) ?? wbState
+      const nextState = toggleModalRelation(latest, relationId)
+      workbenchStates.set(projectId, nextState)
+      if (relationDialog) {
+        syncRelationDialogContent(relationDialog, wbData, nextState, locale, modalCallbacks)
+      }
+    },
+    onSaveModal: () => {
+      bumpAskSeq(projectId)
+      const latest = workbenchStates.get(projectId) ?? wbState
+      workbenchStates.set(projectId, saveRelationModal(latest, wbData))
+      destroyRelationDialog()
+      draw()
+    },
+    onCloseModal: () => {
+      const latest = workbenchStates.get(projectId) ?? wbState
+      workbenchStates.set(projectId, closeRelationModal(latest))
+      destroyRelationDialog()
+      draw()
+    },
+  }
+  syncRelationDialogContent(relationDialog, wbData, wbState, locale, modalCallbacks)
+  if (!relationDialog.open) {
+    relationDialog.showModal()
+  }
+}
+const SYSTEM_WORKBENCH_MIN_WIDTH = 960
+const shouldUseSystemWorkbench = () => window.innerWidth >= SYSTEM_WORKBENCH_MIN_WIDTH
 const botRuns = new Map<string, BotRunState | null>()
 const botRunLists = new Map<string, BotRunState[]>()
 const botRecoveryPrompts = new Map<string, { prompt: string; intent: TaskIntent; degradedReason?: string }>()
@@ -96,7 +368,7 @@ const current = () => editors.get(active)
 const linked = (p: Project) => state.workspaces.find((w) => w.id === p.workspace)
 const key = () => crypto.randomUUID()
 const draft = (fields: Fields): Draft => ({ fields: { ...fields }, requestKey: key(), locale })
-const account = (page = '') => external('https://thingweave.com/account?lang=' + locale + page)
+const account = (page = '') => external(profile.origin + '/account?lang=' + locale + page)
 const projectWeb = (id: string, seq?: number | null) =>
   account('&project=' + encodeURIComponent(id) + (seq ? '&snapshot_seq=' + seq : ''))
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = '') {
@@ -829,7 +1101,7 @@ function menu() {
     button(t('topbar.accountMenu.openWeb'), () => account(), 'option'),
     button(
       t('topbar.accountMenu.manageGrants'),
-      () => external('https://thingweave.com/oauth/grants'),
+      () => external(profile.origin + '/oauth/grants'),
       'option',
     ),
     button(
@@ -869,7 +1141,7 @@ function languageSwitch() {
   control.setAttribute('aria-label', control.title)
   for (const next of ['zh', 'en'] as const) {
     const b = button(
-      next === 'zh' ? '中文' : 'EN',
+      next === 'zh' ? (translate(locale, 'wb.zh')) : 'EN',
       () => switchLocale(next),
       next === locale ? 'langBtn active' : 'langBtn',
       t(next === 'zh' ? 'lang.toZh' : 'lang.toEn'),
@@ -927,6 +1199,7 @@ function top() {
       'plus',
       t('add'),
       () => {
+        leaveWorkbench(active)
         active = ''
         creating = true
         manual = new Set()
@@ -939,9 +1212,28 @@ function top() {
   }
   return head
 }
+function closeWorkbenchRelationModalState(projectId: string) {
+  if (!projectId) return
+  const prevWb = workbenchStates.get(projectId)
+  if (prevWb?.relationModalOpen) {
+    workbenchStates.set(projectId, closeRelationModal(prevWb))
+  }
+}
+function closeWorkbenchGroupModalState(projectId: string) {
+  if (!projectId) return
+  const prevWb = workbenchStates.get(projectId)
+  if (prevWb?.groupModalOpen) {
+    workbenchStates.set(projectId, closeGroupModal(prevWb))
+  }
+}
 function go(next: typeof tab) {
   openRun++
   collapseCleanBomEdit(current())
+  leaveWorkbench(active)
+  closeWorkbenchRelationModalState(active)
+  closeWorkbenchGroupModalState(active)
+  destroyRelationDialog()
+  destroyGroupDialog()
   active = ''
   creating = false
   tab = next
@@ -1126,6 +1418,18 @@ async function switchLocale(next: Locale) {
   const expectedQuick = quickRun
   const ticket = ++localeRun
   pendingLocale = next
+  for (const [id, wb] of workbenchStates) {
+    bumpAskSeq(id)
+    const updated = exitMultiSelect(wb)
+    delete updated.question
+    delete updated.importError
+    delete updated.groupModalError
+    for (const field of ['previewJsonOverride','customJsonOverride'] as const) {
+      const preview = updated[field]
+      if (preview) Object.assign(preview, parseSystemModelJson(preview.rawText ?? preview.formattedJson, preview.fileName, next))
+    }
+    workbenchStates.set(id, updated)
+  }
   locale = setDocumentLocale(next)
   draw()
   try {
@@ -1606,10 +1910,10 @@ function mutation(d: Editor, patch: Partial<Fields>): Mutation {
     requestKey: key(),
   }
 }
-async function save(d: Editor, recalculate = false) {
+async function save(d: Editor, recalculate = false, captured?: Mutation) {
   clearTimeout(d.timer)
   if (d.saving) {
-    if (recalculate) debounce(d, () => run(() => save(d, true)))
+    if (recalculate) debounce(d, () => run(() => save(d, true, captured)))
     return
   }
   if (!writable() || editors.get(d.base.id) !== d || d.conflict || state.sync.kind === 'conflict') return
@@ -1629,7 +1933,8 @@ async function save(d: Editor, recalculate = false) {
   const indicator = root.querySelector('.saved')
   if (indicator && active === d.base.id) indicator.textContent = t('sync.saving')
   const applyPatch = async (bom: boolean) => {
-    const payload = mutation(d, bom ? { materials: d.fields.materials } : patch)
+    if (bom && captured && captured.patch.materials !== d.fields.materials) return false
+    const payload = bom ? captured ?? mutation(d, { materials: d.fields.materials }) : mutation(d, patch)
     const response = await rpc(bom ? 'project.estimateBom' : 'project.patch', payload)
     if (session !== state.auth.session) return false
     apply(response, false)
@@ -1643,7 +1948,10 @@ async function save(d: Editor, recalculate = false) {
     return true
   }
   try {
-    if (Object.keys(patch).length && !(await applyPatch(false))) return
+    if (Object.keys(patch).length) {
+      if (!(await applyPatch(false))) return
+      if (captured) captured.revision = d.base.revision
+    }
     if (recalculate && !(await applyPatch(true))) return
     synced = true
   } finally {
@@ -1740,9 +2048,7 @@ function workbench(d: Editor) {
       const fallbackInbox = fallbackRun.inboxPath ?? `.thingweave/bot-inbox/${fallbackRun.taskRunId}.json`
       const fallbackPrompt =
         savedRecovery?.prompt ??
-        (locale === 'zh'
-          ? `[ThingWeave Orca Bot Bridge] project=${fallbackRun.projectId} rev=${fallbackRun.recordRevision} run=${fallbackRun.taskRunId} session=${fallbackRun.targetSessionId} · 完整任务信封已写入 ${fallbackInbox}。请按逐项 SOP 处理并将进度与候选变更写入 .thingweave/bot-runs/${fallbackRun.taskRunId}.json；未经用户确认严禁自动修改 hardware/bom.csv 或调用 auto 落库。`
-          : `[ThingWeave Orca Bot Bridge] project=${fallbackRun.projectId} rev=${fallbackRun.recordRevision} run=${fallbackRun.taskRunId} session=${fallbackRun.targetSessionId} · Full task envelope written to ${fallbackInbox}. Process per-item SOP and write progress/proposals to .thingweave/bot-runs/${fallbackRun.taskRunId}.json; do NOT auto-edit hardware/bom.csv or auto-save until user confirms.`)
+        (translate(locale, 'wb.botBridge', { fallbackRunProjectId: fallbackRun.projectId, fallbackRunRecordRevision: fallbackRun.recordRevision, fallbackRunTaskRunId: fallbackRun.taskRunId, fallbackRunTargetSessionId: fallbackRun.targetSessionId, fallbackInbox }))
       bom.append(
         group(
           'line bridgeNoticeRow',
@@ -1838,6 +2144,7 @@ function workbench(d: Editor) {
   return box
 }
 function show(detail: Detail) {
+  if (active !== detail.id) leaveWorkbench(active)
   const existing = editors.get(detail.id)
   if (existing) merge(existing, detail)
   else editors.set(detail.id, edit(detail))
@@ -2143,7 +2450,14 @@ async function follow(p: Project, d: Editor) {
   notice(t('ws.followSwitchedToast', { title: p.title }))
 }
 async function open(id: string) {
-  if (active && active !== id) collapseCleanBomEdit(current())
+  if (active && active !== id) {
+    collapseCleanBomEdit(current())
+    leaveWorkbench(active)
+    closeWorkbenchRelationModalState(active)
+    closeWorkbenchGroupModalState(active)
+    destroyRelationDialog()
+    destroyGroupDialog()
+  }
   suggestedId = updatedId = ''
   const ticket = ++openRun
   if (editors.has(id) && state.sync.kind === 'offline') {
@@ -2157,11 +2471,18 @@ async function open(id: string) {
 function apply(next: Snapshot, render = true) {
   if (state && next.runId === state.runId && next.seq <= state.seq) return
   if (!state || state.auth.session !== next.auth.session) {
+    destroyRelationDialog()
+    destroyGroupDialog()
     document.querySelector('dialog')?.remove()
     quickRun++
     busy = false
     for (const d of editors.values()) clearTimeout(d.timer)
+    leaveWorkbench(active)
     editors.clear()
+    workbenchStates.clear()
+    drafts.clear()
+    contexts.clear()
+    askSequences.clear()
     botRuns.clear()
     botRunLists.clear()
     botRecoveryPrompts.clear()
@@ -2180,7 +2501,14 @@ function apply(next: Snapshot, render = true) {
   state = next
   if (active && !next.projects.some((p) => p.id === active && !p.deleted_at)) {
     clearTimeout(current()?.timer)
+    leaveWorkbench(active)
     editors.delete(active)
+    workbenchStates.delete(active)
+    drafts.delete(active)
+    contexts.delete(active)
+    askSequences.delete(active)
+    destroyRelationDialog()
+    destroyGroupDialog()
     active = ''
     openRun++
   }
@@ -2217,7 +2545,7 @@ async function pull(force: boolean) {
         row.record_revision === before.revision &&
         row.title === before.fields.title,
     )
-    if (!unchanged) {
+    if (!unchanged || before.capabilities?.save || before.capabilities?.analyze) {
       const cloud = await rpc('project.get', { id: d.base.id, locale })
       if (!d.saving && d === current() && before === d.base && lang === locale) {
         if ((cloud.seq ?? 0) > (before.seq ?? 0)) updatedId = d.base.id
@@ -2309,11 +2637,550 @@ function authBanner() {
   }
   return null
 }
+function resetCloudView(data: SystemWorkbenchData, old?: SystemWorkbenchState) {
+  const fresh = createInitialWorkbenchState(data)
+  if (!old) return fresh
+  return {
+    ...fresh,
+    activeStep: old.activeStep,
+    selectedMaterialId: old.selectedMaterialId,
+    activeCheckByMaterial: old.activeCheckByMaterial,
+    previewCsvOverride: old.previewCsvOverride,
+    previewJsonOverride: old.previewJsonOverride,
+    previewPendingConfirm: old.previewPendingConfirm,
+    previewSourceKind: old.previewSourceKind,
+    importCheckStage: old.importCheckStage,
+  }
+}
+
+async function saveCloud(editor: Editor, draft: WorkbenchDraft) {
+  const id = editor.base.id
+  const currentDraft = () => drafts.get(id) === draft && editors.get(id) === editor
+  if (draft.saving || draft.error === 'conflict' || !currentDraft()) return
+  draft.saving = true
+  draw()
+  try {
+    const result = await rpc('workbench.save', draft.input)
+    if (!currentDraft()) return
+    if ('error' in result) {
+      draft.error = result.error
+      if (result.error === 'conflict') {
+        const latest = await rpc('project.get', { id, locale })
+        if (currentDraft()) {
+          merge(editor, latest)
+          const local = workbenchStates.get(id)
+          if (local) delete local.cloudVersion
+        }
+      }
+    } else {
+      drafts.delete(id)
+      const view = versionOf(editor.base)
+      if (
+        id === result.project_id &&
+        view.snapshotSeq === result.snapshot_seq &&
+        view.revision === result.revision &&
+        view.workbenchRevision === draft.input.workbenchRevision
+      ) {
+        editor.base = { ...editor.base, workbench: result.workbench }
+      }
+    }
+  } catch {
+    if (!draft.error) draft.error = 'unavailable'
+  } finally {
+    draft.saving = false
+    if (current() === editor) draw()
+  }
+}
+
+function renderSave(
+  view: HTMLElement,
+  editor: Editor,
+  draft: WorkbenchDraft,
+  canSave: boolean,
+  cloud: SystemWorkbenchData,
+) {
+  const bar = view.querySelector('.swTopBar')!
+  if (draft.error === 'conflict') {
+    const compare = el('details', 'swCompare swConflict')
+    compare.open = true
+    const table = group('swDifference', label(t('wb.localDraft')), label(t('wb.currentProject')))
+    for (const change of draft.input.changes) {
+      table.append(
+        el('span', '', changeSummary(draft.view, change)),
+        el('span', '', changeSummary(cloud, change)),
+      )
+    }
+    const raw = el('details')
+    raw.append(
+      el('summary', '', t('wb.rawChanges')),
+      el('pre', 'swImportRawJson', JSON.stringify(draft.input.changes, null, 2)),
+      el('pre', 'swImportRawJson', JSON.stringify(editor.base.workbench, null, 2)),
+    )
+    compare.append(
+      el('summary', '', t('wb.conflict')),
+      table,
+      raw,
+      button(
+        translate(locale, 'wb.discardDraftAndUseCloudCopy'),
+        () => {
+          drafts.delete(editor.base.id)
+          workbenchStates.delete(editor.base.id)
+          draw()
+        },
+        'swSecondaryBtn',
+      ),
+    )
+    bar.after(compare)
+  } else {
+    if (draft.error) bar.after(el('p', 'swImportError', t(`wb.${draft.error}`)))
+    const save = button(
+      draft.saving ? t('sync.saving') : translate(locale, 'wb.saveToCloud'),
+      () => saveCloud(editor, draft),
+      'swSecondaryBtn',
+    )
+    save.dataset.action = 'save-workbench'
+    save.disabled = draft.saving || !canSave
+    bar.append(save)
+  }
+  if (draft.saving || draft.error === 'conflict') {
+    view.querySelectorAll<HTMLElement>('.swGrid, .swImportGrid').forEach((grid) => {
+      grid.inert = true
+    })
+  }
+}
+
 function draw() {
   if (!state) {
     if (problem) root.replaceChildren(button(t('sync.error'), () => pull(false), 'outline'))
     return
   }
+  const activeEditor = current()
+  if (activeEditor && !activeEditor.editing && shouldUseSystemWorkbench()) {
+    const real = activeEditor.base
+    const fixture = real.workbench && 'sample' in real.workbench && real.workbench.sample
+    const detail: Detail =
+      sampling || fixture
+        ? {
+            ...real,
+            id: sampling ? 'sample-env-sampler' : real.id,
+            workbench: createEnvironmentalSamplerPayload(locale),
+            capabilities: undefined,
+          }
+        : real
+    const botRun = botRuns.get(detail.id) ?? null
+    const baseWbData: SystemWorkbenchData = detail.workbench
+      ? normalizeWorkbenchPayload(detail.workbench, detail, state, botRun, locale)
+      : buildWorkbenchFromDetail(detail, state, botRun, locale)
+    const { id } = detail
+    const version = versionOf(detail)
+    const context = JSON.stringify([version, locale, baseWbData.bomContentFingerprint, baseWbData.canAnalyze])
+    const previous = workbenchStates.get(id)
+    let prevWbState = invalidateStaleCloudOverrides(previous, baseWbData)
+    let draft = drafts.get(id)
+    if (contexts.has(id) && contexts.get(id) !== context) {
+      bumpAskSeq(id)
+      if (prevWbState) prevWbState = exitMultiSelect(prevWbState)
+    }
+    if (!baseWbData.agentConnection.connected && requests.has(id)) bumpAskSeq(id)
+    contexts.set(id, context)
+    const cloudVersion = JSON.stringify(version)
+    if ((baseWbData.cloud || draft) && previous && previous.cloudVersion !== cloudVersion) {
+      if (draft) draft.error = 'conflict'
+      prevWbState = resetCloudView(baseWbData, prevWbState)
+    }
+    const wbData = applyCommittedWorkbenchData(baseWbData, prevWbState, locale)
+    const wbState = reconcileWorkbenchState(prevWbState, wbData)
+    wbState.cloudVersion = cloudVersion
+    workbenchStates.set(detail.id, wbState)
+    const canSave = Boolean(detail.capabilities?.save && baseWbData.cloud && writable())
+    if (canSave && !draft?.saving && draft?.error !== 'conflict') {
+      const changes = changesFor(baseWbData, wbData, wbState)
+      if (!changes.length) {
+        drafts.delete(id)
+        draft = undefined
+      } else if (JSON.stringify(changes) !== JSON.stringify(draft?.input.changes)) {
+        draft = {
+          view: wbData,
+          input: { ...version, changes, requestKey: key(), extensions: baseWbData.cloud?.extensions },
+        }
+        drafts.set(id, draft)
+      } else if (draft) {
+        draft.view = wbData
+      }
+    }
+    root.classList.add('swActive')
+    const scroll = root.scrollTop
+    const wbView = renderSystemWorkbench(wbData, wbState, locale, {
+      onBack: () => {
+        if (sampling) {
+          leaveWorkbench(id)
+          draw()
+        } else go(tab)
+      },
+      onEditBom:
+        !sampling && !draft?.saving && writable()
+          ? () => {
+              activeEditor.editing = true
+              draw()
+              root.querySelector<HTMLTextAreaElement>('.materials')?.focus()
+            }
+          : undefined,
+      onSample:
+        !sampling && !fixture
+          ? () => {
+              leaveWorkbench(id)
+              sampling = true
+              ++importReadSeq
+              draw()
+            }
+          : undefined,
+      onQuestion: (question) => {
+        const latest = workbenchStates.get(id) ?? wbState
+        bumpAskSeq(id)
+        workbenchStates.set(id, {
+          ...latest,
+          question,
+          agentAnalysisBusy: false,
+          agentAnalysisError: undefined,
+          agentAnalysisResult: undefined,
+        })
+        if (latest.agentAnalysisBusy || latest.agentAnalysisError || latest.agentAnalysisResult) draw()
+      },
+      onSelectStep: (step) => {
+        bumpAskSeq(detail.id)
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, selectWorkbenchStep(latest, step))
+        draw()
+      },
+      onToggleSource: () => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, { ...latest, sourceExpanded: !latest.sourceExpanded })
+        draw()
+      },
+      onSelectMaterial: (materialId) => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, selectMaterial(latest, wbData, materialId))
+        draw()
+      },
+      onSelectCheck: (materialId, checkId) => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, selectMaterialCheck(latest, wbData, materialId, checkId))
+        draw()
+      },
+      onSetCheckStatus: (materialId, checkId, status) => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, setCheckStatus(latest, wbData, materialId, checkId, status))
+        draw()
+      },
+      onSkipCheck: () => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, skipActiveCheck(latest, wbData))
+        draw()
+      },
+      onAddGroup: () => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, openGroupModal(latest, wbData, locale))
+        draw()
+      },
+      onMoveGroup: (groupId, direction) => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, moveGroup(latest, wbData, groupId, direction))
+        draw()
+      },
+      onReorderGroup: (sourceGroupId, targetGroupId) => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, reorderGroup(latest, wbData, sourceGroupId, targetGroupId))
+        draw()
+      },
+      onAssignMaterialGroup: (materialId, targetGroupId) => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, assignMaterialToGroup(latest, wbData, materialId, targetGroupId))
+        draw()
+      },
+      onUndoNewGroup: () => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, undoNewGroup(latest))
+        draw()
+      },
+      onEditRelations: () => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, openRelationModal(latest, wbData))
+        draw()
+      },
+      onEnterMultiSelect: () => {
+        bumpAskSeq(detail.id)
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, enterMultiSelect(latest, wbData))
+        draw()
+      },
+      onExitMultiSelect: () => {
+        bumpAskSeq(detail.id)
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, exitMultiSelect(latest))
+        draw()
+      },
+      onToggleMultiSelectMaterial: (materialId) => {
+        bumpAskSeq(detail.id)
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, toggleMultiSelectMaterial(latest, wbData, materialId))
+        draw()
+      },
+      onRemoveMultiSelectMaterial: (materialId) => {
+        bumpAskSeq(detail.id)
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, removeMultiSelectMaterial(latest, materialId))
+        draw()
+      },
+      onClearMultiSelect: () => {
+        bumpAskSeq(detail.id)
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, clearMultiSelect(latest))
+        draw()
+      },
+      onAskAgentRelations: () => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        if (
+          !latest.multiSelectActive ||
+          latest.multiSelectIds.length < 2 ||
+          !(latest.question ?? t('wb.question')).trim() ||
+          latest.agentAnalysisBusy
+        ) {
+          return
+        }
+        const projectId = detail.id
+        const capturedIds = [...latest.multiSelectIds]
+        const capturedMatById = new Map(wbData.materials.map((m) => [m.id, m]))
+        const capturedKeys = capturedIds.map((id) => {
+          const mat = capturedMatById.get(id)
+          return mat ? getMaterialIdentityKey(mat) : id
+        })
+        const capturedLocale = locale
+        const seq = bumpAskSeq(projectId)
+        if (!wbData.agentConnection.connected) {
+          const answer = synthesizeSelectedRelationAnalysis(wbData, capturedIds, capturedLocale)
+          workbenchStates.set(id, { ...latest, agentAnalysisResult: answer, agentAnalysisError: undefined })
+          draw()
+          return
+        }
+        const nextBusy: SystemWorkbenchState = { ...latest, agentAnalysisBusy: true }
+        delete nextBusy.agentAnalysisResult
+        delete nextBusy.agentAnalysisError
+        workbenchStates.set(projectId, nextBusy)
+        draw()
+
+        const matchesCapturedSelection = (s: SystemWorkbenchState | undefined): s is SystemWorkbenchState =>
+          Boolean(
+            s &&
+              s.agentAnalysisBusy === true &&
+              s.multiSelectActive &&
+              s.multiSelectIds.length === capturedIds.length &&
+              s.multiSelectIds.every((id, idx) => id === capturedIds[idx]) &&
+              capturedIds.every((id, idx) => {
+                const stored = s.multiSelectKeys?.[id]
+                return stored === undefined || stored === capturedKeys[idx]
+              }),
+          )
+
+        const question = latest.question ?? t('wb.question')
+        const ask = async () => {
+          const local = () =>
+            relationAnalysisAdapter({
+              projectId,
+              data: wbData,
+              selectedMaterialIds: capturedIds,
+              question,
+              locale: capturedLocale,
+            })
+          if (
+            !detail.capabilities?.analyze ||
+            !wbData.cloud ||
+            !wbData.agentConnection.connected ||
+            !capturedIds.every((id) => capturedMatById.get(id)?.binding)
+          )
+            return local()
+          const requestId = key()
+          requests.set(id, requestId)
+          const relations = wbData.relations.flatMap(relationInput)
+          const input = {
+            ...version,
+            requestId,
+            question,
+            locale: capturedLocale,
+            selectedMaterialIds: capturedIds,
+            shippingCountry: detail.fields.country || null,
+            relations,
+            timeoutMs: profile.timeouts.default,
+            adoptedRelationIds: relations.filter((r) => r.status === 'adopted').map((r) => r.relation_id),
+          }
+          try {
+            const result = await rpc('workbench.analyzeRelations', input).catch(() => null)
+            if (!result || ('error' in result && result.error === 'unavailable')) return local()
+            if ('error' in result)
+              throw new Error(
+                translate(capturedLocale, result.error === 'timeout' ? 'wb.timeout' : 'wb.cancelled'),
+              )
+            const answer = checkedAnalysis(
+              input,
+              result,
+              wbData,
+              synthesizeSelectedRelationAnalysis(wbData, capturedIds, capturedLocale),
+            )
+            if (!answer) throw new Error(translate(capturedLocale, 'wb.stale'))
+            return answer
+          } finally {
+            if (requests.get(id) === requestId) requests.delete(id)
+          }
+        }
+        void ask()
+          .then((analysis) => {
+            const cur = workbenchStates.get(projectId)
+            if (
+              getAskSeq(projectId) !== seq ||
+              current() !== activeEditor ||
+              locale !== capturedLocale ||
+              !matchesCapturedSelection(cur)
+            ) {
+              return
+            }
+            const nextState: SystemWorkbenchState = {
+              ...cur,
+              agentAnalysisBusy: false,
+              agentAnalysisResult: analysis,
+            }
+            delete nextState.agentAnalysisError
+            workbenchStates.set(projectId, nextState)
+          })
+          .catch((err: unknown) => {
+            const cur = workbenchStates.get(projectId)
+            if (
+              getAskSeq(projectId) !== seq ||
+              current() !== activeEditor ||
+              locale !== capturedLocale ||
+              !matchesCapturedSelection(cur)
+            ) {
+              return
+            }
+            const msg = err instanceof Error ? err.message : String(err)
+            const nextState: SystemWorkbenchState = {
+              ...cur,
+              agentAnalysisBusy: false,
+              agentAnalysisError: msg,
+            }
+            delete nextState.agentAnalysisResult
+            workbenchStates.set(projectId, nextState)
+          })
+          .finally(() => {
+            if (getAskSeq(projectId) !== seq) return
+            clearAskBusyState(projectId)
+            if (current() === activeEditor) draw()
+          })
+      },
+      onPreviewSource: (kind) => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, previewImportSource(latest, wbData, kind))
+        draw()
+      },
+      onImportFile: async (kind, file) => {
+        const readSeq = ++importReadSeq
+        const baseline = wbState.lastCloudBaseline
+        const stillCurrent = () => current() === activeEditor && readSeq === importReadSeq
+        try {
+          const rawText = await file.text()
+          if (!stillCurrent()) return
+          const parsed =
+            kind === 'csv'
+              ? parseCsvImport(rawText, file.name, locale)
+              : parseSystemModelJson(rawText, file.name, locale)
+          const latest = workbenchStates.get(detail.id) ?? wbState
+          workbenchStates.set(detail.id, previewImportSource(latest, baseline, kind, parsed))
+        } catch (err) {
+          if (!stillCurrent()) return
+          const message =
+            (err instanceof Error && err.message.trim()) ||
+            translate(locale, 'wb.couldNotReadFile', { fileName: file.name })
+          const latest = workbenchStates.get(detail.id) ?? wbState
+          workbenchStates.set(detail.id, setImportError(latest, message))
+        }
+        draw()
+      },
+      onToggleRawSource: () => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, toggleRawSource(latest))
+        draw()
+      },
+      onConfirmImport: () => {
+        if (baseWbData.readOnlyRaw !== undefined) return
+        if (current() !== activeEditor || activeEditor.base !== real) return
+        const latest = workbenchStates.get(detail.id)
+        if (!latest?.previewPendingConfirm) return
+        const nextState = confirmImportAndStartChecks(latest, wbData)
+        if (nextState.previewPendingConfirm) return
+        bumpAskSeq(detail.id)
+        workbenchStates.set(detail.id, nextState)
+        if (!sampling && !fixture && latest.previewSourceKind === 'csv' && latest.previewCsvOverride) {
+          persistImportedMaterials(latest.previewCsvOverride.rawText)
+        }
+        draw()
+      },
+      onAdvanceCheckStage: () => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, advanceImportCheckStage(latest))
+        draw()
+      },
+      onToggleDraftRelation: (relationId) => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, toggleDraftRelation(latest, relationId))
+        draw()
+      },
+      onCommitImportRelations: () => {
+        bumpAskSeq(detail.id)
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        const nextState = commitImportRelations(latest, wbData)
+        workbenchStates.set(detail.id, nextState)
+        draw()
+      },
+      onSkipImportChecks: () => {
+        const latest = workbenchStates.get(detail.id) ?? wbState
+        workbenchStates.set(detail.id, skipImportChecks(latest, wbData))
+        draw()
+      },
+      onAgentStatusClick: () => {
+        run(() => (signed() ? refreshNow() : signIn()))
+      },
+    })
+    const bar = wbView.querySelector('.swTopBar')!
+    bar.append(languageSwitch())
+    if (signed()) bar.append(button(translate(locale, 'wb.account'), menu, 'swAccount swLinkAction'))
+    if (!canSave) bar.append(label(t('wb.session'), 'swSession'))
+    if (draft) renderSave(wbView, activeEditor, draft, canSave, baseWbData)
+
+    const question = root.querySelector<HTMLInputElement>('.swQuestion')
+    const restoreQuestion = question && document.activeElement === question
+    const panes = ['.swGroups', '.swGraphViewport', '.swRelationList', '.swImportMain', '.swInspector']
+    const offsets = panes.map((selector) => root.querySelector(selector))
+    root.replaceChildren(wbView)
+    panes.forEach((selector, index) => {
+      const old = offsets[index]
+      if (old) wbView.querySelector(selector)?.scrollTo(old.scrollLeft, old.scrollTop)
+    })
+    if (restoreQuestion) {
+      const next = wbView.querySelector<HTMLInputElement>('.swQuestion')
+      next?.focus()
+      next?.setSelectionRange(question.selectionStart, question.selectionEnd)
+    }
+    root.scrollTop = scroll
+    syncRelationDialog(detail.id, wbData, wbState)
+    syncGroupDialog(detail.id, wbData, wbState)
+    return
+  }
+  if (activeEditor) {
+    leaveWorkbench(activeEditor.base.id)
+    closeWorkbenchRelationModalState(activeEditor.base.id)
+    closeWorkbenchGroupModalState(activeEditor.base.id)
+  }
+  destroyRelationDialog()
+  destroyGroupDialog()
+  root.classList.remove('swActive')
   const focus = document.activeElement
   const restore =
     focus instanceof HTMLTextAreaElement || focus instanceof HTMLInputElement
@@ -2422,6 +3289,13 @@ const poller = createAdaptivePoller({
   },
 })
 poller.start()
+if (typeof window.matchMedia === 'function') {
+  for (const media of ['(min-width: 960px)', '(min-width: 1200px)', '(min-width: 1280px)']) {
+    window.matchMedia(media).addEventListener?.('change', () => {
+      if (state && current()) draw()
+    })
+  }
+}
 root.replaceChildren(...Array.from({ length: 5 }, () => group('skeleton')))
 subscribe(
   () => state,

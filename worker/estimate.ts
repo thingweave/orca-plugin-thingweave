@@ -13,20 +13,41 @@ import {
 } from '../shared/bot-loop-contract.ts'
 import type { Detail, Task } from '../shared/protocol.ts'
 import { translate } from '../shared/i18n.ts'
-import type { Check, Fields, Locale } from '../shared/protocol.ts'
+import type { Check, Fields, Locale, Quote } from '../shared/protocol.ts'
 type Line = {
   line_id: string
   name: string
   quantity: number
   mpn?: string
   supplier_part?: string
-  supplier_reference?: { usd: number }
+  supplier_reference?: {
+    usd: number
+    supplier?: string
+    pack_size?: number
+    observed_on?: string
+    url?: string
+    source?: string
+    as_of?: string
+    source_url?: string
+  }
+  quote?: {
+    status: string
+    amount: number | null
+    currency: string | null
+    pack_size?: number
+    as_of?: string
+    source?: string
+    shipping_country?: string
+  }
   reference_unit_usd?: number | null
   reference_quote?: {
     unit_price?: number
     pack_size?: number
     currency?: string
     source_url?: string
+    observed_on?: string
+    source?: string
+    as_of?: string
   }
   sourcing_category?: string
   excluded_from_electronic_total?: boolean
@@ -44,6 +65,7 @@ type Line = {
 }
 export type Result = {
   saved_project?: { project_id: string | null; auto_saved: boolean; replayed?: boolean }
+  region?: { country_code?: string }
   region_coverage?: { tier: string }
   totals?: {
     estimated_landed_cost_usd?: number | null
@@ -111,6 +133,39 @@ export function partAdvice(part: ImpactPart, locale: Locale) {
     return translate(locale, 'detail.preSoldered', { sku: action.upgrade_sku })
   return part[locale === 'zh' ? 'summary_zh' : 'summary_en']
 }
+function lineQuote(line: Line, selfProvided: boolean, country: string | null): Quote {
+  const quote = line.quote
+  if (quote)
+    return {
+      status: selfProvided ? 'self_provided' : quote.status,
+      amount: quote.amount,
+      currency: quote.currency,
+      shippingCountry: quote.shipping_country ?? country,
+      source: quote.source,
+      asOf: quote.as_of,
+      packSize: quote.pack_size,
+    }
+  const supplier = line.supplier_reference
+  const ref = line.reference_quote
+  const amount = supplier?.usd ?? ref?.unit_price ?? line.reference_unit_usd ?? null
+  return {
+    status: selfProvided
+      ? 'self_provided'
+      : (line.pricing_status ?? (amount === null ? 'unknown' : 'reference')),
+    amount,
+    shippingCountry: country,
+    currency: supplier ? 'USD' : (ref?.currency ?? (line.reference_unit_usd != null ? 'USD' : null)),
+    packSize: supplier?.pack_size ?? ref?.pack_size,
+    source:
+      supplier?.supplier ??
+      supplier?.source ??
+      supplier?.source_url ??
+      supplier?.url ??
+      ref?.source ??
+      ref?.source_url,
+    asOf: supplier?.observed_on ?? supplier?.as_of ?? ref?.observed_on ?? ref?.as_of,
+  }
+}
 export function summarize(
   r: Result,
   locale: Locale,
@@ -128,7 +183,9 @@ export function summarize(
       ? {
           status: sys.status,
           issues: (sys.findings ?? [])
-            .filter((f) => f.severity === 'block' || f.severity === 'degrade' || f.code === 'no_capable_usb_host')
+            .filter(
+              (f) => f.severity === 'block' || f.severity === 'degrade' || f.code === 'no_capable_usb_host',
+            )
             .map((f) => (locale === 'zh' ? f.message_zh : f.message_en)),
         }
       : undefined
@@ -173,6 +230,8 @@ export function summarize(
               ? (line.reference_unit_usd ?? line.reference_quote?.unit_price ?? null)
               : null
           return {
+            lineId: line.line_id,
+            quote: lineQuote(line, selfProvided, r.region?.country_code ?? null),
             name: line.name,
             quantity: line.quantity,
             sku: line.changes?.mpn || line.changes?.vendor_sku || line.mpn || line.supplier_part || '',

@@ -7,8 +7,9 @@ import type {
   ProposalStatus,
   StagedBomProposal,
 } from './bot-loop-contract.ts'
+import type { SystemWorkbenchPayload } from './workbench-model.ts'
 
-export const STUDIO_VERSION = '0.11.6'
+export const STUDIO_VERSION = '0.12.0'
 export const UPDATE_COMMAND = 'orca plugin update thingweave.thingweave'
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/
 export function compareSemver(a: string, b: string): -1 | 0 | 1 | null {
@@ -86,6 +87,109 @@ export type Project = {
   workspace?: string
   pending?: boolean
 }
+export type Provenance = 'user_confirmed' | 'agent_verified' | 'local_heuristic'
+export type Evidence = { id: string; text: string; source?: string; url?: string; provenance?: Provenance }
+export type PartBinding = { material_id: string; part_fingerprint: string }
+type CloudCheck = PartBinding & {
+  check_id: string
+  status: 'pending' | 'checking' | 'confirmed' | 'failed'
+  provenance: Exclude<Provenance, 'local_heuristic'>
+  evidence?: Evidence[]
+  title?: string
+  question?: string
+}
+export type CloudRelation = {
+  relation_id: string
+  relation_fingerprint?: string
+  from_material_id: string
+  from_part_fingerprint: string
+  from_port: string
+  to_material_id: string
+  to_part_fingerprint: string
+  to_port: string
+  relation_kind: string
+  status: 'candidate' | 'adopted'
+  provenance?: Provenance
+  evidence?: Evidence[]
+}
+type ImportedModel = { file_name: string; raw_text: string }
+type CloudGroup = { group_id: string; name: string }
+export type CloudWorkbench = {
+  schemaVersion: 1
+  base_snapshot_seq: number | null
+  base_project_version: number
+  workbench_revision: number
+  materials: (PartBinding & {
+    line_id: string
+    name: string
+    quantity: number
+    mpn: string | null
+    part_id: string | null
+    category_id?: string
+  })[]
+  groups: CloudGroup[]
+  group_order: string[]
+  material_group_overrides: (PartBinding & { group_id: string })[]
+  checks: CloudCheck[]
+  relations: CloudRelation[]
+  imported_model?: ImportedModel
+  extensions?: Record<string, unknown>
+}
+export type WorkbenchChange =
+  | ({ op: 'set_check' } & CloudCheck)
+  | ({ op: 'move_material'; group_id: string | null } & PartBinding)
+  | ({ op: 'set_relation' } & CloudRelation)
+  | ({ op: 'upsert_group' } & CloudGroup)
+  | { op: 'delete_group'; group_id: string }
+  | { op: 'order_groups'; group_order: string[] }
+  | ({ op: 'import_model' } & ImportedModel)
+export type WorkbenchBase = {
+  projectId: string
+  snapshotSeq: number | null
+  revision: number
+  workbenchRevision: number
+}
+export type SaveWorkbench = WorkbenchBase & {
+  requestKey: string
+  changes: WorkbenchChange[]
+  extensions?: Record<string, unknown>
+}
+type Echo = { project_id: string; snapshot_seq: number | null; revision: number; workbench_revision: number }
+export type AnalysisRequest = WorkbenchBase & {
+  requestId: string
+  selectedMaterialIds: string[]
+  question: string
+  locale: Locale
+  shippingCountry: string | null
+  relations: CloudRelation[]
+  adoptedRelationIds: string[]
+  timeoutMs: number
+}
+export type AnalysisResponse = Echo & {
+  schema_version: 1
+  request_id: string
+  part_fingerprints: Record<string, string>
+  question: string
+  locale: Locale
+  shipping_country: string | null
+  provenance: Provenance
+  summary: string
+  advisory_note: string
+  unknown_direct_relation: boolean
+  confirmed_relations: CloudRelation[]
+  candidate_relations: CloudRelation[]
+  highlighted_relation_ids: string[]
+  evidence: Evidence[]
+}
+export type Quote = {
+  status: string
+  amount: number | null
+  currency: string | null
+  shippingCountry: string | null
+  packSize?: number
+  asOf?: string
+  source?: string
+}
 export type Check = {
   electrical: string[]
   checked: boolean
@@ -107,6 +211,8 @@ export type Check = {
     quantity: number
     sku: string
     price: number | 'estimated' | null
+    lineId?: string
+    quote?: Quote
     referenceUnitUsd?: number | null
     referencePackSize?: number | null
     referenceCurrency?: string | null
@@ -124,6 +230,11 @@ export type Detail = {
   check?: Check
   impact: string[]
   history: { snapshot_seq: number; created_at: string }[]
+  workbench?:
+    | SystemWorkbenchPayload
+    | CloudWorkbench
+    | { schemaVersion: number; read_only: true; raw_text: string }
+  capabilities?: { save: boolean; analyze: boolean; conditionalBom: boolean }
 }
 export type Mutation = {
   id: string
@@ -199,6 +310,20 @@ export type Requests = {
   'update.dismiss': [{ version: string }, Snapshot]
   'project.create': [Draft, Detail]
   'project.get': [{ id: string; locale: Locale; snapshot?: number }, Detail]
+  'workbench.save': [
+    SaveWorkbench,
+    (
+      | (Echo & { workbench: CloudWorkbench })
+      | {
+          error: 'conflict' | 'limit' | 'missing_project_write_scope' | 'unavailable'
+        }
+    ),
+  ]
+  'workbench.analyzeRelations': [
+    AnalysisRequest,
+    AnalysisResponse | { error: 'cancelled' | 'timeout' | 'unavailable' },
+  ]
+  'workbench.cancel': [{ requestId: string }, { cancelled: boolean }]
   'project.history': [{ id: string }, Detail['history']]
   'project.patch': [Mutation, Snapshot]
   'project.estimateBom': [Mutation, Snapshot]

@@ -16,7 +16,9 @@ import {
 } from '../shared/bot-loop-contract.ts'
 import type { Host } from '../shared/protocol.ts'
 
-const storeKey = 'studio.botLoop.v1'
+import { storageKey } from '../shared/profile.ts'
+
+const storeKey = storageKey('studio.botLoop.v1')
 
 type PersistedBotLoop = {
   version: 1
