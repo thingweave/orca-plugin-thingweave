@@ -1,13 +1,12 @@
+import { storageKey, redirectUri, resource } from '../shared/profile.ts'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { Host, Snapshot } from '../shared/protocol.ts'
 import { Failure, origin, type Send } from './http-client.ts'
 export const STUDIO_CLIENT_NAME = 'ThingWeave Studio (Orca)'
-const clientKey = 'studio.oauth.client.v1',
-  secretKey = 'thingweave.oauth.tokens.v1',
-  hasSignedInKey = 'studio.auth.hasSignedIn.v1',
-  cacheKey = 'studio.cache.projects.v1'
-const redirectUri = origin + '/oauth/studio-callback',
-  resource = origin + '/mcp'
+const clientKey = storageKey('studio.oauth.client.v1'),
+  secretKey = storageKey('thingweave.oauth.tokens.v1'),
+  hasSignedInKey = storageKey('studio.auth.hasSignedIn.v1'),
+  cacheKey = storageKey('studio.cache.projects.v1')
 const sha256Hex = (value: string) => createHash('sha256').update(value).digest('hex')
 type Client = { clientId: string; registeredAt: number; redirectUri: string }
 export type Tokens = {

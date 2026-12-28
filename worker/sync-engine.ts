@@ -1,3 +1,4 @@
+import { storageKey } from '../shared/profile.ts'
 import {
   blank,
   afterWrite,
@@ -50,7 +51,7 @@ import { lstat, mkdir, readFile, realpath, rename, rmdir, unlink, writeFile } fr
 import { createHash } from 'node:crypto'
 import { isAbsolute, join, relative } from 'node:path'
 
-const preferredKey = 'studio.preferredAgent.v1'
+const preferredKey = storageKey('studio.preferredAgent.v1')
 const csvPath = 'hardware/bom.csv'
 const snapshotPath = '.thingweave/project.snapshot.json'
 const infoPath = '.thingweave/project.json'
@@ -166,12 +167,12 @@ export function injectProject(bindings: Map<string, Binding>, event: LaunchEvent
     env: { ...event.env, THINGWEAVE_PROJECT_ID: bound.projectId, THINGWEAVE_PROJECT_TITLE: bound.title },
   }
 }
-const cacheKey = 'studio.cache.projects.v1',
-  queueKey = 'studio.syncQueue.v1',
-  linksKey = 'studio.workspaceLinks.v1',
-  localeKey = 'studio.locale.v1',
-  guestKey = 'studio.guestDraft.v1',
-  updateKey = 'studio.updateCheck.v1'
+const cacheKey = storageKey('studio.cache.projects.v1'),
+  queueKey = storageKey('studio.syncQueue.v1'),
+  linksKey = storageKey('studio.workspaceLinks.v1'),
+  localeKey = storageKey('studio.locale.v1'),
+  guestKey = storageKey('studio.guestDraft.v1'),
+  updateKey = storageKey('studio.updateCheck.v1')
 const updateTtlMs = 6 * 60 * 60 * 1000
 const updateRetryBackoffMs = 5 * 60 * 1000
 type UpdateCheckState = { checkedAt: number; latestVersion: string | null; dismissedVersion?: string }
@@ -195,6 +196,7 @@ function parseUpdateState(raw: unknown): UpdateCheckState | undefined {
 }
 type Preferences = { shipping_country?: string | null; solderless_only?: boolean | null }
 type Remote = {
+  workbench?: Detail['workbench']
   project: {
     title: string
     requirements_version?: number
@@ -335,6 +337,15 @@ export function engine(
   send?: Send,
   now = Date.now,
 ) {
+  type Capabilities = NonNullable<Detail['capabilities']>
+  let discovery: Promise<Capabilities> | undefined
+  function capabilities() {
+    if (!call.capabilities) return undefined
+    return discovery ??= call.capabilities().catch(() => {
+      discovery = undefined
+      return { save: false, analyze: false, conditionalBom: false }
+    })
+  }
   const runId = crypto.randomUUID()
   let seq = 0,
     mutationVersion = 0,
@@ -503,13 +514,25 @@ export function engine(
     if (newlyListed) await reconcile(true)
   }
   const mirrorReads = new Map<string, symbol>()
-  async function refreshMirror(id: string, remote?: Remote, saved?: Saved | null) {
+  function beginMirrorRead(id: string): { ws: string; token: symbol } | null {
+    const ws = links[id]
+    const workspace = workspaceInfo.get(ws)
+    if (!workspace || !local(workspace) || bindings.get(ws)?.projectId !== id) return null
+    const token = Symbol()
+    mirrorReads.set(ws, token)
+    return { ws, token }
+  }
+  function endMirrorRead(read: { ws: string; token: symbol } | null) {
+    if (read && mirrorReads.get(read.ws) === read.token) mirrorReads.delete(read.ws)
+  }
+  async function refreshMirror(id: string, remote?: Remote, saved?: Saved | null, readToken?: symbol) {
     const ws = links[id]
     const workspace = workspaceInfo.get(ws)
     if (!workspace || !local(workspace) || bindings.get(ws)?.projectId !== id) return
-    const read = Symbol()
-    mirrorReads.set(ws, read)
+    const read = readToken ?? Symbol()
+    if (!readToken) mirrorReads.set(ws, read)
     const current = () => mirrorReads.get(ws) === read && bindings.get(ws)?.projectId === id
+    if (!current()) return
     try {
       remote ??= await latestProject(id)
       const latest = remote.latest_bom_snapshot
@@ -606,7 +629,7 @@ export function engine(
     queue = ((await storage.get(queueKey)) as Pending[]) ?? []
     guest = ((await storage.get(guestKey)) as Draft) ?? undefined
     updateState = parseUpdateState(await storage.get(updateKey))
-    for (const key of ['thingweave.studio.localize.v1', 'thingweave.studio.state.v1']) {
+    for (const key of ['thingweave.studio.localize.v1', 'thingweave.studio.state.v1'].map(storageKey)) {
       const old = (await storage.get(key)) as {
         locale?: unknown
         pastedBom?: string
@@ -615,7 +638,7 @@ export function engine(
       } | null
       if (!old) continue
       if (
-        key === 'thingweave.studio.state.v1' &&
+        key === storageKey('thingweave.studio.state.v1') &&
         !savedLocale &&
         (old.locale === 'zh' || old.locale === 'en')
       )
@@ -646,6 +669,7 @@ export function engine(
     return snapshot()
   }
   async function clear() {
+    discovery = undefined
     mutationVersion++
     quickRunSeq++
     projects = []
@@ -730,28 +754,86 @@ export function engine(
   function requireWrite() {
     if (!auth.view().canWrite) throw new Failure(403)
   }
-  async function connected<T>(id: string, name: string, params: object = {}, retry = true): Promise<T> {
+  async function connected<T>(
+    id: string,
+    name: string,
+    params: object = {},
+    retry = true,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (signal?.aborted) throw new Failure(503, 'cancelled')
     if (!projects.some((row) => row.id === id && !row.deleted_at)) throw new Failure(404)
     if (!connections[id]) {
       requireWrite()
-      const bound = await call<{ connection_id: string }>('project_bind', { project_id: id })
+      const bound = await call<{ connection_id: string }>('project_bind', { project_id: id }, false, signal)
       connections[id] = bound.connection_id
       await cache()
     }
     try {
-      return await call<T>(name, { ...params, connection_id: connections[id] })
+      if (signal?.aborted) throw new Failure(503, 'cancelled')
+      return await call<T>(name, { ...params, connection_id: connections[id] }, false, signal)
     } catch (e) {
       if (
         retry &&
+        !signal?.aborted &&
         e instanceof Failure &&
         ['connection_invalid', 'connection_expired_during_read', 'summary_write_forbidden'].includes(
           e.message,
         )
       ) {
         delete connections[id]
-        return connected(id, name, params, false)
+        return connected(id, name, params, false, signal)
       }
       throw e
+    }
+  }
+  async function saveWorkbench(v: Requests['workbench.save'][0]): Promise<Requests['workbench.save'][1]> {
+    if (!auth.view().canWrite) return { error: 'missing_project_write_scope' }
+    if (!(await capabilities())?.save) return { error: 'unavailable' }
+    try {
+      return await connected(v.projectId, 'workbench_save', {
+        project_id: v.projectId,
+        expected_snapshot_seq: v.snapshotSeq,
+        expected_version: v.revision,
+        expected_workbench_revision: v.workbenchRevision,
+        request_key: v.requestKey,
+        changes: v.changes,
+        extensions: v.extensions,
+      })
+    } catch (error) {
+      if (error instanceof Failure) {
+        if (error.status === 409) return { error: 'conflict' }
+        if (error.status === 429) return { error: 'limit' }
+        if (error.message === 'missing_project_write_scope') return { error: error.message }
+      }
+      return { error: 'unavailable' }
+    }
+  }
+  async function analyze(
+    v: Requests['workbench.analyzeRelations'][0],
+    signal: AbortSignal,
+  ): Promise<Requests['workbench.analyzeRelations'][1]> {
+    if (!(await capabilities())?.analyze) return { error: 'unavailable' }
+    try {
+      return await connected(
+        v.projectId,
+        'workbench_analyze_relations',
+        {
+          project_id: v.projectId,
+          snapshot_seq: v.snapshotSeq ?? undefined,
+          request_id: v.requestId,
+          selected_material_ids: v.selectedMaterialIds,
+          question: v.question,
+          locale: v.locale,
+          shipping_country: v.shippingCountry,
+          relations: v.relations,
+          adopted_relation_ids: v.adoptedRelationIds,
+        },
+        true,
+        signal,
+      )
+    } catch (error) {
+      return { error: error instanceof Failure && error.message === 'timeout' ? 'timeout' : 'unavailable' }
     }
   }
   async function latestProject(id: string) {
@@ -763,53 +845,62 @@ export function engine(
     }
   }
   async function detail(id: string, locale: Locale, snapshotSeq?: number): Promise<Detail> {
-    const remote = snapshotSeq ? await connected<Remote>(id, 'project_get') : await latestProject(id)
-    const {
-      project,
-      latest_bom_snapshot,
-      latest_snapshot,
-      requirement_impact_review: review,
-    } = remote
-    const row = projects.find((p) => p.id === id)
-    if (!row) throw new Failure(404)
-    const req = project.requirements
-    const seq = snapshotSeq ?? latest_bom_snapshot?.snapshot_seq ?? row.latest_snapshot_seq ?? null
-    const inlineMatches =
-      !snapshotSeq &&
-      latest_snapshot &&
-      (latest_snapshot.snapshot?.snapshot_seq === undefined ||
-        latest_snapshot.snapshot.snapshot_seq === seq)
-    const saved = seq
-      ? inlineMatches
-        ? latest_snapshot
-        : await connected<Saved>(id, 'project_get', { snapshot_seq: seq })
-      : null
-    if (latest_bom_snapshot)
-      await refreshMirror(id, remote, seq === latest_bom_snapshot.snapshot_seq ? saved : null)
-    const items = saved?.input?.items
-    const materials = saved?.input?.pasted_bom ?? (items?.length ? bomCsv(items) : (req.materials ?? ''))
-    const fields = {
-      title: project.title,
-      purpose: req.purpose ?? '',
-      budget: req.budget,
-      qty: req.quantity,
-      ...assemblyFields(remote, row),
-      materials,
-    }
-    const impact = new Map(review?.affected_parts.map((p) => [p.line_id, partAdvice(p, locale)]))
-    const check = saved?.result ? summarize(saved.result, locale, false, impact) : undefined
-    row.keywords = materials.slice(0, 1500)
-    return {
-      id,
-      enclosure: saved?.input?.enclosure_constraints
-        ? JSON.stringify(saved.input.enclosure_constraints)
-        : undefined,
-      revision: project.record_revision,
-      seq,
-      fields,
-      history: [],
-      impact: [...impact.values()],
-      ...(check ? { check } : {}),
+    const mirrorRead = beginMirrorRead(id)
+    try {
+      const remote = snapshotSeq ? await connected<Remote>(id, 'project_get') : await latestProject(id)
+      const {
+        project,
+        latest_bom_snapshot,
+        latest_snapshot,
+        requirement_impact_review: review,
+      } = remote
+      const row = projects.find((p) => p.id === id)
+      if (!row) throw new Failure(404)
+      const req = project.requirements
+      const seq = snapshotSeq ?? latest_bom_snapshot?.snapshot_seq ?? row.latest_snapshot_seq ?? null
+      const inlineMatches =
+        !snapshotSeq &&
+        latest_snapshot &&
+        (latest_snapshot.snapshot?.snapshot_seq === undefined ||
+          latest_snapshot.snapshot.snapshot_seq === seq)
+      const saved = seq
+        ? inlineMatches
+          ? latest_snapshot
+          : await connected<Saved>(id, 'project_get', { snapshot_seq: seq })
+        : null
+      if (latest_bom_snapshot && mirrorRead)
+        await refreshMirror(id, remote, seq === latest_bom_snapshot.snapshot_seq ? saved : null, mirrorRead.token)
+      const items = saved?.input?.items
+      const materials = saved?.input?.pasted_bom ?? (items?.length ? bomCsv(items) : (req.materials ?? ''))
+      const fields = {
+        title: project.title,
+        purpose: req.purpose ?? '',
+        budget: req.budget,
+        qty: req.quantity,
+        ...assemblyFields(remote, row),
+        materials,
+      }
+      const impact = new Map(review?.affected_parts.map((p) => [p.line_id, partAdvice(p, locale)]))
+      const check = saved?.result ? summarize(saved.result, locale, false, impact) : undefined
+      for (const line of check?.lines ?? []) {
+        if (line.quote) line.quote.shippingCountry ??= fields.country || null
+      }
+      row.keywords = materials.slice(0, 1500)
+      return {
+        id,
+        enclosure: saved?.input?.enclosure_constraints
+          ? JSON.stringify(saved.input.enclosure_constraints)
+          : undefined,
+        revision: project.record_revision,
+        seq,
+        ...(!snapshotSeq ? { workbench: remote.workbench, capabilities: await capabilities() } : {}),
+        fields,
+        history: [],
+        impact: [...impact.values()],
+        ...(check ? { check } : {}),
+      }
+    } finally {
+      endMirrorRead(mirrorRead)
     }
   }
   async function history(id: string): Promise<Detail['history']> {
@@ -928,7 +1019,10 @@ export function engine(
         m.seq !== (remote.latest_bom_snapshot?.snapshot_seq ?? null)
       )
         throw new Failure(409)
-      await calculate({ fields, locale, requestKey }, true, id)
+      const conditions = (await capabilities())?.conditionalBom
+        ? { expected_version: revision, expected_snapshot_seq: m.seq }
+        : undefined
+      await calculate({ fields, locale, requestKey }, true, id, conditions)
       await refreshMirror(id)
       return
     }
@@ -1647,7 +1741,14 @@ export function engine(
       throw new Failure(409, 'proposal_stale')
     }
     const taskRunId = found.run.taskRunId
-    const remote = await connected<Remote>(v.projectId, 'project_get')
+    const mirrorRead = beginMirrorRead(v.projectId)
+    let remote: Remote
+    try {
+      remote = await connected<Remote>(v.projectId, 'project_get')
+    } catch (e) {
+      endMirrorRead(mirrorRead)
+      throw e
+    }
     const remoteRevision = remote.project.record_revision
     const remoteSnapshotSeq = remote.latest_bom_snapshot?.snapshot_seq ?? null
     if (
@@ -1655,7 +1756,8 @@ export function engine(
       (remoteRevision !== found.proposal.baseRecordRevision ||
         remoteSnapshotSeq !== found.proposal.baseSnapshotSeq)
     ) {
-      await refreshMirror(v.projectId, remote)
+      if (mirrorRead) await refreshMirror(v.projectId, remote, undefined, mirrorRead.token)
+      endMirrorRead(mirrorRead)
       const conflicted = (await botStore.updateProposal(v.proposalId, expectedScope, {
         taskRunId,
         status: 'conflict',
@@ -1666,6 +1768,7 @@ export function engine(
       notify()
       return { status: 'conflict', proposal: conflicted }
     }
+    endMirrorRead(mirrorRead)
     await botStore.updateProposal(v.proposalId, expectedScope, { taskRunId, status: 'applying' })
     const row = projects.find((p) => p.id === v.projectId)
     const req = remote.project.requirements
@@ -1802,6 +1905,8 @@ export function engine(
     flush,
     clear,
     patch,
+    saveWorkbench,
+    analyze,
     detail,
     history,
     claim,

@@ -1,8 +1,10 @@
 # ThingWeave Studio for Orca
 
-Version `0.11.6` runs in Orca 1.4.291 and later. In the sidebar, choose **Quick Estimate** and paste a parts list or click an example to check compatibility and regional prices. This sends the list to ThingWeave’s public Model Context Protocol (MCP) endpoint. The latest unsigned estimate stays on this device. Sign in with edit access to save it as a cloud project.
+Version `0.12.0` runs in Orca 1.4.291 and later. In the sidebar, choose **Quick Estimate** and paste a parts list or click an example to check compatibility and regional prices. This sends the list to ThingWeave’s public Model Context Protocol (MCP) endpoint. The latest unsigned estimate stays on this device. Sign in with edit access to save it as a cloud project.
 
-Studio uses Chinese if your browser or Orca lists Chinese as a language, or if a project title contains Chinese characters. Otherwise, Studio uses English. Select **中文** or **EN** in the top bar to override this choice. Studio remembers your selection on this device even after you sign out.
+Studio uses Chinese if your browser or Orca lists Chinese as a language, or if a project title contains Chinese characters. Otherwise, Studio uses English. Select **中文** (**ZH** in English) or **EN** in the top bar to override this choice. Studio remembers your selection on this device even after you sign out.
+
+On a wide screen, open a project to review its parts, connections and checks. **Try sample** opens a separate example. **Save to cloud** saves your workbench edits when the service supports it. **This session only** means those edits stay in the panel until you close it or sign out. Confirming an uploaded CSV saves the parts list separately. You can still review local estimates offline.
 
 In **All Projects**, click a row or focus its title and press Enter to edit requirements. Studio saves them after a short pause. Choose **Edit BOM**, then **Save & recalculate** to record a new estimate.
 
