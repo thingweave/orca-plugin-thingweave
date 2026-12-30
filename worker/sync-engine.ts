@@ -1655,7 +1655,8 @@ export function engine(
     if (
       preservedInput &&
       typeof preservedInput.require_complete_device === 'boolean' &&
-      preservedInput.require_complete_device
+      preservedInput.require_complete_device &&
+      !draft.fields.solderless
     ) {
       merged.require_complete_device = true
     }
@@ -1806,7 +1807,8 @@ export function engine(
             connected<Saved>(id, 'project_get', { snapshot_seq: remoteSeq }),
           )
         }
-        preserveCompleteDevice = savedSnap?.input?.require_complete_device === true
+        preserveCompleteDevice =
+          !fields.solderless && savedSnap?.input?.require_complete_device === true
       }
       const conditions = (await readInWrite(() => capabilities()))?.conditionalBom
         ? {

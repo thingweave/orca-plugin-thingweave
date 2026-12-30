@@ -344,7 +344,7 @@ export function taskBrief(d: Detail, task: Task, terminal = false, confirmOnly =
   const goal = [objective, task.customNote?.trim(), f.purpose].filter(Boolean).join(' · ')
   const end = confirmOnly
     ? tr(
-        '仅分析并输出候选物料清单变更供用户审查；未经用户明确确认，严禁修改 hardware/bom.csv 或调用 localize_hardware_bom 自动回写云端。',
+        '仅分析并输出待确认清单改动供用户审查；未经用户明确确认，严禁修改 hardware/bom.csv 或调用 localize_hardware_bom 自动回写云端。',
         'Analyze and output candidate BOM changes for user review only; do NOT modify hardware/bom.csv or call localize_hardware_bom to auto-write back without explicit user confirmation.',
       )
     : tr(
