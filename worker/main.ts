@@ -159,6 +159,7 @@ export default async function activate(api: Host) {
   handle('project.estimateBom', studio.patch)
   handle('project.setArchived', (v) => studio.archive(v.id, v.archived))
   handle('project.resolveConflict', (v) => studio.resolve(v.id, v.keep))
+  handle('project.discardRejectedDraft', studio.discardRejectedDraft)
   handleRead('estimate.runQuick', studio.quick)
   handle('estimate.claimDraft', studio.claim)
   handle('project.moveToTrash', studio.moveToTrash)

@@ -9,7 +9,7 @@ import type {
 } from './bot-loop-contract.ts'
 import type { SystemWorkbenchPayload } from './workbench-model.ts'
 
-export const STUDIO_VERSION = '0.13.0'
+export const STUDIO_VERSION = '0.13.1'
 export const UPDATE_COMMAND = 'orca plugin update thingweave.thingweave'
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/
 export function compareSemver(a: string, b: string): -1 | 0 | 1 | null {
@@ -234,6 +234,11 @@ export type Detail = {
   id: string
   revision: number
   seq: number | null
+  incompleteDetail?: boolean
+  pendingReuseDraft?: Partial<Fields>
+  pendingReuseBomCount?: number
+  pendingReuseCleared?: boolean
+  rejectedReuseDraft?: Partial<Fields>
   fields: Fields
   check?: Check
   impact: string[]
@@ -355,6 +360,7 @@ export type CommunityReuseResult =
       sourceSlug: string
       sourceRevision: string
       lineagePersisted?: boolean
+      bomPendingSync?: boolean
     }
   | { ok: false; error: 'revision_changed'; requestedRevision: string; currentRevision: string }
   | {
@@ -528,6 +534,7 @@ export type Requests = {
   'project.estimateBom': [Mutation, Snapshot]
   'project.setArchived': [{ id: string; archived: boolean }, Snapshot]
   'project.resolveConflict': [{ id: string; keep: boolean }, Snapshot]
+  'project.discardRejectedDraft': [{ id: string; fields?: (keyof Fields)[] }, Snapshot]
   'estimate.runQuick': [Draft, Check]
   'estimate.claimDraft': [undefined, Detail]
   'project.moveToTrash': [{ id: string }, { snapshot: Snapshot; unboundWorkspaceId: string | null }]

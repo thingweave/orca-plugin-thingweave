@@ -179,8 +179,15 @@ const cacheKey = storageKey('studio.cache.projects.v1'),
   localeKey = storageKey('studio.locale.v1'),
   guestKey = storageKey('studio.guestDraft.v1'),
   updateKey = storageKey('studio.updateCheck.v1'),
-  lineageKey = storageKey('studio.communityLineage.v1')
-type LineageCache = { session: string; byProject: Record<string, CommunitySourceLineage> }
+  lineageKey = storageKey('studio.communityLineage.v1'),
+  rejectedDraftsKey = storageKey('studio.rejectedReuseDrafts.v1')
+type LineageCache = {
+  account?: string
+  session: string
+  byProject: Record<string, CommunitySourceLineage>
+  nonRetryable?: string[]
+  migratedKeys?: string[]
+}
 function parseCommunityLineage(raw: unknown): CommunitySourceLineage | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const rec = raw as Record<string, unknown>
@@ -200,16 +207,62 @@ function parseCommunityLineage(raw: unknown): CommunitySourceLineage | undefined
     ...(reused_at ? { reused_at } : {}),
   }
 }
-function parseLineageCache(raw: unknown, session: string | null | undefined): Record<string, CommunitySourceLineage> {
-  if (!session || !raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+function parseLineageCache(
+  raw: unknown,
+  account: string | null | undefined,
+): { byProject: Record<string, CommunitySourceLineage>; nonRetryable: string[]; migratedKeys: string[] } {
+  if (!account || !raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { byProject: {}, nonRetryable: [], migratedKeys: [] }
+  }
   const rec = raw as Record<string, unknown>
-  if (rec.session !== session || !rec.byProject || typeof rec.byProject !== 'object') return {}
+  const owner = typeof rec.account === 'string' && rec.account ? rec.account : rec.session
+  if (owner !== account || !rec.byProject || typeof rec.byProject !== 'object') {
+    return { byProject: {}, nonRetryable: [], migratedKeys: [] }
+  }
   const out: Record<string, CommunitySourceLineage> = {}
   for (const [id, entry] of Object.entries(rec.byProject as Record<string, unknown>)) {
     const parsed = parseCommunityLineage(entry)
     if (parsed) out[id] = parsed
   }
-  return out
+  const nonRetryable = Array.isArray(rec.nonRetryable)
+    ? rec.nonRetryable.filter((id): id is string => typeof id === 'string' && id in out)
+    : []
+  const migratedKeys = Array.isArray(rec.migratedKeys)
+    ? rec.migratedKeys.filter((k): k is string => typeof k === 'string' && k.length > 0)
+    : []
+  return { byProject: out, nonRetryable, migratedKeys }
+}
+function parseRejectedDraftsCache(
+  raw: unknown,
+  account: string | null | undefined,
+): {
+  byProject: Record<string, Partial<Fields>>
+  lineageByProject: Record<string, CommunitySourceLineage>
+  migratedSessions: string[]
+} {
+  if (!account || !raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { byProject: {}, lineageByProject: {}, migratedSessions: [] }
+  }
+  const rec = raw as Record<string, unknown>
+  const owner = typeof rec.account === 'string' && rec.account ? rec.account : rec.session
+  if (owner !== account || !rec.byProject || typeof rec.byProject !== 'object') {
+    return { byProject: {}, lineageByProject: {}, migratedSessions: [] }
+  }
+  const lineageByProject: Record<string, CommunitySourceLineage> = {}
+  if (rec.lineageByProject && typeof rec.lineageByProject === 'object' && !Array.isArray(rec.lineageByProject)) {
+    for (const [id, entry] of Object.entries(rec.lineageByProject as Record<string, unknown>)) {
+      const parsed = parseCommunityLineage(entry)
+      if (parsed) lineageByProject[id] = parsed
+    }
+  }
+  const migratedSessions = Array.isArray(rec.migratedSessions)
+    ? rec.migratedSessions.filter((s): s is string => typeof s === 'string' && s.length > 0)
+    : []
+  return {
+    byProject: { ...(rec.byProject as Record<string, Partial<Fields>>) },
+    lineageByProject,
+    migratedSessions,
+  }
 }
 const updateTtlMs = 6 * 60 * 60 * 1000
 const updateRetryBackoffMs = 5 * 60 * 1000
@@ -264,7 +317,25 @@ type Remote = {
     changed_constraints: { shipping_country: string | null; solderless_required: boolean }
   }
 }
-type Pending = Mutation & { rejected?: boolean }
+type Pending = Mutation & {
+  rejected?: boolean
+  uncertainInitialBom?: boolean
+  uncertainReq?: boolean
+  preWriteValues?: Partial<Fields>
+  expectedCompleteDevice?: boolean
+  expectedEstimateInputs?: {
+    country: string
+    qty: number
+    solderless: boolean
+    budget: Fields['budget']
+  }
+  discardLineageOnDrop?: boolean
+  conflict?: boolean
+  cleanupRejectedOnly?: boolean
+  lineageOnly?: boolean
+  account?: string
+  communityLineage?: CommunitySourceLineage
+}
 type Cache = { session: string; projects: Project[]; connections: Record<string, string> }
 type MirrorLine = NonNullable<Result['lines']>[number] & {
   pack_size?: number
@@ -477,14 +548,139 @@ export function engine(
   const updateAbort = new AbortController()
   let links: Record<string, string> = {},
     connections: Record<string, string> = {},
-    communityLineage: Record<string, CommunitySourceLineage> = {}
-  const saveLineageCache = () => {
-    const session = auth.view().session
-    if (!session) return Promise.resolve()
-    const payload: LineageCache = { session, byProject: communityLineage }
-    return Promise.resolve(storage.set(lineageKey, payload)).catch(() => {})
+    communityLineage: Record<string, CommunitySourceLineage> = {},
+    rejectedReuseDrafts: Record<string, Partial<Fields>> = {},
+    rejectedReuseLineage: Record<string, CommunitySourceLineage> = {}
+  let rejectedDraftsCacheDirty = false
+  const dirtyRejectedProjects = new Set<string>()
+  let rejectedDraftsLock = Promise.resolve()
+  const serializeRejectedDrafts = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = rejectedDraftsLock.then(fn, fn)
+    rejectedDraftsLock = run.then(
+      () => {},
+      () => {},
+    )
+    return run
   }
-  function extractSourceLineage(remote: Remote, id: string): CommunitySourceLineage | undefined {
+  const unpersistedLineageNonRetryable = new Set<string>()
+  const provisionalProjects = new Map<string, number>()
+  const expiredProvisionalProjects = new Set<string>()
+  const migratedSessionDraftKeys = new Set<string>()
+  const migratedLineageKeys = new Set<string>()
+  const activeCreatingProjects = new Set<string>()
+  const clearedPendingReuse = new Set<string>()
+  const activeCreateRevisions = new Map<string, { preWrite: number; confirmed?: number } | undefined>()
+  const accountKey = () => {
+    const user = auth.view()
+    const email = typeof user.email === 'string' ? user.email.trim().toLowerCase() : ''
+    return email || user.session || ''
+  }
+  const rejectedDraftsKeyFor = (account = accountKey()) =>
+    account ? `${rejectedDraftsKey}.${account}` : ''
+  const lineageKeyFor = (account = accountKey()) =>
+    account ? `${lineageKey}.${account}` : ''
+  const saveLineageCache = (throwOnError = false) => {
+    const session = auth.view().session
+    const account = accountKey()
+    const key = lineageKeyFor(account)
+    if (!session || !account || !key) return Promise.resolve()
+    const payload: LineageCache = {
+      account,
+      session,
+      byProject: communityLineage,
+      ...(unpersistedLineageNonRetryable.size
+        ? { nonRetryable: [...unpersistedLineageNonRetryable] }
+        : {}),
+      ...(migratedLineageKeys.size ? { migratedKeys: [...migratedLineageKeys] } : {}),
+    }
+    const writePromise = Promise.resolve().then(() => storage.set(key, payload))
+    return throwOnError ? writePromise : writePromise.catch(() => {})
+  }
+  async function loadAccountLineageIntoState() {
+    const account = accountKey()
+    const session = auth.view().session
+    const key = lineageKeyFor(account)
+    const fromAccount = key
+      ? parseLineageCache(await storage.get(key), account)
+      : { byProject: {}, nonRetryable: [], migratedKeys: [] }
+    for (const k of fromAccount.migratedKeys) migratedLineageKeys.add(k)
+    const sessionLKey = session && account && session !== account ? lineageKeyFor(session) : ''
+    const fromSessionKey =
+      sessionLKey && !migratedLineageKeys.has(sessionLKey)
+        ? parseLineageCache(await storage.get(sessionLKey), session)
+        : { byProject: {}, nonRetryable: [], migratedKeys: [] }
+    const fromLegacy =
+      session && !migratedLineageKeys.has(lineageKey)
+        ? parseLineageCache(await storage.get(lineageKey), session)
+        : { byProject: {}, nonRetryable: [], migratedKeys: [] }
+    communityLineage = { ...fromLegacy.byProject, ...fromSessionKey.byProject, ...fromAccount.byProject }
+    unpersistedLineageNonRetryable.clear()
+    for (const id of [...fromLegacy.nonRetryable, ...fromSessionKey.nonRetryable, ...fromAccount.nonRetryable]) {
+      if (id in communityLineage) unpersistedLineageNonRetryable.add(id)
+    }
+  }
+  const saveRejectedDraftsCache = (throwOnError = false) => {
+    const account = accountKey()
+    const key = rejectedDraftsKeyFor(account)
+    if (!account || !key) return Promise.resolve()
+    const payload = {
+      account,
+      byProject: rejectedReuseDrafts,
+      ...(Object.keys(rejectedReuseLineage).length ? { lineageByProject: rejectedReuseLineage } : {}),
+      ...(migratedSessionDraftKeys.size ? { migratedSessions: [...migratedSessionDraftKeys] } : {}),
+    }
+    const writePromise = Promise.resolve()
+      .then(() => storage.set(key, payload))
+      .then(() => {
+        rejectedDraftsCacheDirty = false
+        dirtyRejectedProjects.clear()
+      })
+    return throwOnError ? writePromise : writePromise.catch(() => {})
+  }
+  const isQueueEntryOwnedByActiveAccount = (entry: Pending) => {
+    const activeAccount = accountKey()
+    const activeSession = auth.view().session
+    if (!activeAccount && !activeSession) return false
+    if (entry.account) {
+      return entry.account === activeAccount || (Boolean(activeSession) && entry.account === activeSession)
+    }
+    return projects.some((p) => p.id === entry.id && !p.deleted_at)
+  }
+  function applyPendingRejectedCleanups() {
+    for (const entry of queue) {
+      if (!entry.cleanupRejectedOnly || !isQueueEntryOwnedByActiveAccount(entry)) continue
+      if (entry.communityLineage && !(entry.id in communityLineage)) {
+        communityLineage[entry.id] = entry.communityLineage
+      }
+      const draft = rejectedReuseDrafts[entry.id]
+      if (draft) {
+        for (const key of Object.keys(entry.patch) as (keyof Fields)[]) {
+          delete draft[key]
+        }
+        if (!Object.keys(draft).length) delete rejectedReuseDrafts[entry.id]
+      }
+      if (!rejectedReuseDrafts[entry.id] || 'materials' in entry.patch) {
+        if (rejectedReuseLineage[entry.id] && !(entry.id in communityLineage)) {
+          communityLineage[entry.id] = rejectedReuseLineage[entry.id]
+        }
+        delete rejectedReuseLineage[entry.id]
+      }
+      dirtyRejectedProjects.add(entry.id)
+      rejectedDraftsCacheDirty = true
+    }
+  }
+  function restoreRejectedDraftsAndLineage(loaded: ReturnType<typeof parseRejectedDraftsCache>) {
+    rejectedReuseDrafts = loaded.byProject
+    rejectedReuseLineage = loaded.lineageByProject
+    for (const s of loaded.migratedSessions) migratedSessionDraftKeys.add(s)
+    for (const [id, lineage] of Object.entries(rejectedReuseLineage)) {
+      if (id in rejectedReuseDrafts && !(id in communityLineage)) {
+        communityLineage[id] = lineage
+      }
+    }
+    applyPendingRejectedCleanups()
+  }
+  function extractCloudLineage(remote: Remote): CommunitySourceLineage | undefined {
     const wbExt =
       remote.workbench &&
       typeof remote.workbench === 'object' &&
@@ -493,7 +689,7 @@ export function engine(
       typeof remote.workbench.extensions === 'object'
         ? (remote.workbench.extensions as Record<string, unknown>).community_source
         : undefined
-    const cloud =
+    return (
       parseCommunityLineage(remote.project.community_source) ??
       parseCommunityLineage(remote.project.source_solution) ??
       parseCommunityLineage(remote.project.lineage) ??
@@ -501,14 +697,25 @@ export function engine(
       parseCommunityLineage(remote.project.requirements.source_solution) ??
       parseCommunityLineage(remote.project.requirements.lineage) ??
       parseCommunityLineage(wbExt)
+    )
+  }
+  function extractSourceLineage(remote: Remote, id: string): CommunitySourceLineage | undefined {
+    const cloud = extractCloudLineage(remote)
     if (cloud) {
+      let lineageChanged = false
       if (id in communityLineage) {
         delete communityLineage[id]
         void saveLineageCache()
+        lineageChanged = true
       }
+      if (id in rejectedReuseLineage) {
+        delete rejectedReuseLineage[id]
+        void saveRejectedDraftsCache()
+      }
+      void lineageChanged
       return { ...cloud, persistence: 'cloud' }
     }
-    const local = communityLineage[id]
+    const local = communityLineage[id] ?? rejectedReuseLineage[id]
     return local ? { ...local, persistence: 'local_unpersisted' } : undefined
   }
   const storage = api.storage
@@ -555,7 +762,9 @@ export function engine(
         }
         updateState = next
         lastUpdateFailureAt = 0
-        await Promise.resolve(storage.set(updateKey, next)).catch(() => {})
+        await Promise.resolve()
+          .then(() => storage.set(updateKey, next))
+          .catch(() => {})
         if (JSON.stringify(before) !== JSON.stringify(visibleUpdate())) notify()
       } catch {
         lastUpdateFailureAt = now()
@@ -573,7 +782,9 @@ export function engine(
       dismissedVersion: version.trim(),
     }
     updateState = next
-    await Promise.resolve(storage.set(updateKey, next)).catch(() => {})
+    await Promise.resolve()
+      .then(() => storage.set(updateKey, next))
+      .catch(() => {})
     notify()
     return snapshot()
   }
@@ -585,7 +796,41 @@ export function engine(
         projects = cached.projects
         connections = cached.connections
       }
-      communityLineage = parseLineageCache(await storage.get(lineageKey), auth.view().session)
+      await loadAccountLineageIntoState()
+      restoreRejectedDraftsAndLineage(
+        parseRejectedDraftsCache(
+          rejectedDraftsKeyFor() ? await storage.get(rejectedDraftsKeyFor()) : null,
+          accountKey(),
+        ),
+      )
+      for (const entry of queue) {
+        if (
+          entry.lineageOnly &&
+          entry.communityLineage &&
+          !(entry.id in communityLineage) &&
+          isQueueEntryOwnedByActiveAccount(entry) &&
+          projects.some((p) => p.id === entry.id && !p.deleted_at)
+        ) {
+          communityLineage[entry.id] = entry.communityLineage
+        }
+        if (
+          !entry.lineageOnly &&
+          !entry.cleanupRejectedOnly &&
+          entry.discardLineageOnDrop &&
+          projects.some((p) => p.id === entry.id && !p.deleted_at)
+        ) {
+          provisionalProjects.set(entry.id, Math.max(provisionalProjects.get(entry.id) ?? 0, 6))
+        }
+      }
+      for (const id of Object.keys(rejectedReuseDrafts)) {
+        if (projects.some((p) => p.id === id && !p.deleted_at)) {
+          provisionalProjects.set(id, Math.max(provisionalProjects.get(id) ?? 0, 6))
+        }
+      }
+      const persistedConflict = queue.find(
+        (entry) => entry.conflict && projects.some((p) => p.id === entry.id && !p.deleted_at),
+      )
+      if (persistedConflict && sync.kind === 'idle') sync = { kind: 'conflict', id: persistedConflict.id }
       await reconcile()
     }
     return Boolean(recovered)
@@ -619,7 +864,11 @@ export function engine(
       openId,
       botLoop: botStore.summary(),
       projects: user.session
-        ? projects.map((p) => ({ ...p, workspace: links[p.id], pending: queue.some((m) => m.id === p.id) }))
+        ? projects.map((p) => ({
+            ...p,
+            workspace: links[p.id],
+            pending: queue.some((m) => m.id === p.id && !m.lineageOnly && !m.cleanupRejectedOnly),
+          }))
         : [],
     }
     if (consume) openId = undefined
@@ -761,6 +1010,36 @@ export function engine(
     projects = cached && cached.session === auth.view().session ? cached.projects : []
     connections = projects.length ? cached!.connections : {}
     links = ((await storage.get(linksKey)) as typeof links) ?? {}
+    for (const entry of queue) {
+      if (
+        entry.lineageOnly &&
+        entry.communityLineage &&
+        !(entry.id in communityLineage) &&
+        isQueueEntryOwnedByActiveAccount(entry) &&
+        projects.some((p) => p.id === entry.id && !p.deleted_at)
+      ) {
+        communityLineage[entry.id] = entry.communityLineage
+      }
+      if (
+        !entry.lineageOnly &&
+        !entry.cleanupRejectedOnly &&
+        entry.discardLineageOnDrop &&
+        !provisionalProjects.has(entry.id) &&
+        !expiredProvisionalProjects.has(entry.id) &&
+        projects.some((p) => p.id === entry.id && !p.deleted_at)
+      ) {
+        provisionalProjects.set(entry.id, 6)
+      }
+    }
+    for (const id of Object.keys(rejectedReuseDrafts)) {
+      if (
+        !provisionalProjects.has(id) &&
+        !expiredProvisionalProjects.has(id) &&
+        projects.some((p) => p.id === id && !p.deleted_at)
+      ) {
+        provisionalProjects.set(id, 6)
+      }
+    }
     await reconcile()
   }
   async function init() {
@@ -774,8 +1053,42 @@ export function engine(
       connections = cached.connections
     }
     links = ((await storage.get(linksKey)) as typeof links) ?? {}
-    communityLineage = parseLineageCache(await storage.get(lineageKey), auth.view().session)
+    await loadAccountLineageIntoState()
     queue = ((await storage.get(queueKey)) as Pending[]) ?? []
+    restoreRejectedDraftsAndLineage(
+      parseRejectedDraftsCache(
+        rejectedDraftsKeyFor() ? await storage.get(rejectedDraftsKeyFor()) : null,
+        accountKey(),
+      ),
+    )
+    for (const entry of queue) {
+      if (
+        entry.lineageOnly &&
+        entry.communityLineage &&
+        !(entry.id in communityLineage) &&
+        isQueueEntryOwnedByActiveAccount(entry) &&
+        projects.some((p) => p.id === entry.id && !p.deleted_at)
+      ) {
+        communityLineage[entry.id] = entry.communityLineage
+      }
+      if (
+        !entry.lineageOnly &&
+        !entry.cleanupRejectedOnly &&
+        entry.discardLineageOnDrop &&
+        projects.some((p) => p.id === entry.id && !p.deleted_at)
+      ) {
+        provisionalProjects.set(entry.id, Math.max(provisionalProjects.get(entry.id) ?? 0, 6))
+      }
+    }
+    for (const id of Object.keys(rejectedReuseDrafts)) {
+      if (projects.some((p) => p.id === id && !p.deleted_at)) {
+        provisionalProjects.set(id, Math.max(provisionalProjects.get(id) ?? 0, 6))
+      }
+    }
+    const persistedConflict = queue.find(
+      (entry) => entry.conflict && projects.some((p) => p.id === entry.id && !p.deleted_at),
+    )
+    if (persistedConflict) sync = { kind: 'conflict', id: persistedConflict.id }
     guest = ((await storage.get(guestKey)) as Draft) ?? undefined
     updateState = parseUpdateState(await storage.get(updateKey))
     for (const key of ['thingweave.studio.localize.v1', 'thingweave.studio.state.v1'].map(storageKey)) {
@@ -825,13 +1138,23 @@ export function engine(
     projects = []
     connections = {}
     communityLineage = {}
+    rejectedReuseDrafts = {}
+    rejectedReuseLineage = {}
+    rejectedDraftsCacheDirty = false
+    dirtyRejectedProjects.clear()
+    provisionalProjects.clear()
+    expiredProvisionalProjects.clear()
+    migratedSessionDraftKeys.clear()
+    migratedLineageKeys.clear()
+    activeCreatingProjects.clear()
+    clearedPendingReuse.clear()
+    activeCreateRevisions.clear()
     last = 0
     sync = { kind: 'idle' }
     openId = undefined
     await botStore.clearAll()
     await reconcile()
     await storage.delete(cacheKey)
-    await storage.delete(lineageKey)
   }
   const cache = () =>
     storage.set(cacheKey, { session: auth.view().session, projects, connections, fetchedAt: Date.now() })
@@ -860,12 +1183,55 @@ export function engine(
     expectedMutationVersion?: number,
   ) {
     if (expectedMutationVersion !== undefined && mutationVersion !== expectedMutationVersion) return false
-    projects = rows.map((row) => ({
-      ...row,
-      keywords: projects.find((p) => p.id === row.id)?.keywords ?? '',
-    }))
+    for (const row of rows) {
+      if (
+        !activeCreatingProjects.has(row.id) &&
+        !queue.some(
+          (entry) =>
+            entry.id === row.id &&
+            !entry.lineageOnly &&
+            !entry.cleanupRejectedOnly &&
+            entry.discardLineageOnDrop,
+        ) &&
+        !(row.id in rejectedReuseDrafts)
+      ) {
+        provisionalProjects.delete(row.id)
+      }
+    }
+    const missingProvisional: Project[] = []
+    for (const [id, grace] of provisionalProjects) {
+      if (rows.some((r) => r.id === id)) continue
+      const row = projects.find((p) => p.id === id)
+      if (!row) {
+        if (!activeCreatingProjects.has(id)) provisionalProjects.delete(id)
+        continue
+      }
+      if (row.deleted_at) {
+        provisionalProjects.delete(id)
+        continue
+      }
+      if (activeCreatingProjects.has(id)) {
+        expiredProvisionalProjects.delete(id)
+        provisionalProjects.set(id, 6)
+        missingProvisional.push(row)
+      } else if (grace > 0) {
+        provisionalProjects.set(id, grace - 1)
+        missingProvisional.push(row)
+      } else {
+        provisionalProjects.delete(id)
+        expiredProvisionalProjects.add(id)
+      }
+    }
+    projects = [
+      ...missingProvisional,
+      ...rows.map((row) => ({
+        ...row,
+        keywords: projects.find((p) => p.id === row.id)?.keywords ?? '',
+      })),
+    ]
     for (const id of Object.keys(connections))
-      if (!projects.some((p) => p.id === id && !p.deleted_at)) delete connections[id]
+      if (!activeCreatingProjects.has(id) && !projects.some((p) => p.id === id && !p.deleted_at))
+        delete connections[id]
     let removed = false
     for (const [ws, bound] of bindings) {
       if (!projects.some((p) => p.id === bound.projectId) && links[bound.projectId] === ws) {
@@ -939,27 +1305,52 @@ export function engine(
       throw e
     }
   }
-  async function saveWorkbench(v: Requests['workbench.save'][0]): Promise<Requests['workbench.save'][1]> {
-    if (!auth.view().canWrite) return { error: 'missing_project_write_scope' }
-    if (!(await capabilities())?.save) return { error: 'unavailable' }
+  type SaveWorkbenchInternalResult =
+    | { ok: true; data: Extract<Requests['workbench.save'][1], { workbench: unknown }> }
+    | {
+        ok: false
+        error: Extract<Requests['workbench.save'][1], { error: string }>['error']
+        status?: number
+        message?: string
+      }
+  async function saveWorkbenchInternal(
+    v: Requests['workbench.save'][0],
+  ): Promise<SaveWorkbenchInternalResult> {
+    if (!auth.view().canWrite) return { ok: false, error: 'missing_project_write_scope', status: 403 }
+    if (!(await capabilities())?.save) return { ok: false, error: 'unavailable' }
     try {
-      return await connected(v.projectId, 'workbench_save', {
-        project_id: v.projectId,
-        expected_snapshot_seq: v.snapshotSeq,
-        expected_version: v.revision,
-        expected_workbench_revision: v.workbenchRevision,
-        request_key: v.requestKey,
-        changes: v.changes,
-        extensions: v.extensions,
-      })
+      const data = await connected<Extract<Requests['workbench.save'][1], { workbench: unknown }>>(
+        v.projectId,
+        'workbench_save',
+        {
+          project_id: v.projectId,
+          expected_snapshot_seq: v.snapshotSeq,
+          expected_version: v.revision,
+          expected_workbench_revision: v.workbenchRevision,
+          request_key: v.requestKey,
+          changes: v.changes,
+          extensions: v.extensions,
+        },
+      )
+      return { ok: true, data }
     } catch (error) {
       if (error instanceof Failure) {
-        if (error.status === 409) return { error: 'conflict' }
-        if (error.status === 429) return { error: 'limit' }
-        if (error.message === 'missing_project_write_scope') return { error: error.message }
+        if (error.status === 409) return { ok: false, error: 'conflict', status: 409, message: error.message }
+        if (error.status === 429) return { ok: false, error: 'limit', status: 429, message: error.message }
+        if (error.message === 'missing_project_write_scope')
+          return { ok: false, error: 'missing_project_write_scope', status: error.status, message: error.message }
+        return { ok: false, error: 'unavailable', status: error.status, message: error.message }
       }
-      return { error: 'unavailable' }
+      return {
+        ok: false,
+        error: 'unavailable',
+        message: error instanceof Error ? error.message : String(error),
+      }
     }
+  }
+  async function saveWorkbench(v: Requests['workbench.save'][0]): Promise<Requests['workbench.save'][1]> {
+    const res = await saveWorkbenchInternal(v)
+    return res.ok ? res.data : { error: res.error }
   }
   async function analyze(
     v: Requests['workbench.analyzeRelations'][0],
@@ -988,6 +1379,58 @@ export function engine(
       return { error: error instanceof Failure && error.message === 'timeout' ? 'timeout' : 'unavailable' }
     }
   }
+  function uncertainBomMatchesSnapshot(
+    m: Pending,
+    remote: Remote,
+    savedSnap: Saved | null | undefined,
+    row?: Project,
+  ): boolean {
+    if (!m.uncertainInitialBom) return false
+    const latestSeq = remote.latest_bom_snapshot?.snapshot_seq
+    if (latestSeq === undefined || latestSeq !== (m.seq ?? 0) + 1 || remote.project.record_revision !== m.revision) {
+      return false
+    }
+    const req = remote.project.requirements
+    const remoteMaterials =
+      savedSnap?.input?.pasted_bom ??
+      (savedSnap?.input?.items?.length ? bomCsv(savedSnap.input.items) : undefined)
+    const snapInput = savedSnap?.input as Record<string, unknown> | undefined
+    const reqPrefs = assemblyFields(remote, row)
+    const expectedCountry = m.expectedEstimateInputs
+      ? m.expectedEstimateInputs.country
+      : m.patch.country !== undefined
+        ? m.patch.country
+        : reqPrefs.country
+    const expectedQty = m.expectedEstimateInputs
+      ? m.expectedEstimateInputs.qty
+      : m.patch.qty !== undefined
+        ? m.patch.qty
+        : (req.quantity ?? 1)
+    const expectedSolderless = m.expectedEstimateInputs
+      ? m.expectedEstimateInputs.solderless
+      : m.patch.solderless !== undefined
+        ? m.patch.solderless
+        : reqPrefs.solderless
+    const expectedBudget = m.expectedEstimateInputs
+      ? m.expectedEstimateInputs.budget
+      : m.patch.budget !== undefined
+        ? m.patch.budget
+        : req.budget
+    const snapCountry =
+      typeof snapInput?.shipping_country === 'string' ? snapInput.shipping_country : ''
+    const snapQty =
+      typeof snapInput?.quantity_multiplier === 'number' ? snapInput.quantity_multiplier : 1
+    return (
+      remoteMaterials === m.patch.materials &&
+      (typeof snapInput?.request_key !== 'string' || snapInput.request_key === m.requestKey) &&
+      snapCountry === (expectedCountry || '') &&
+      snapQty === (expectedQty ?? 1) &&
+      Boolean(snapInput?.solderless_only) === Boolean(expectedSolderless) &&
+      (snapInput?.budget_amount ?? null) === (expectedBudget?.amount ?? null) &&
+      (snapInput?.budget_currency ?? null) === (expectedBudget?.currency ?? null) &&
+      Boolean(snapInput?.require_complete_device) === Boolean(m.expectedCompleteDevice)
+    )
+  }
   async function latestProject(id: string) {
     try {
       return await connected<Remote>(id, 'project_get', { include_latest_snapshot: true })
@@ -997,6 +1440,10 @@ export function engine(
     }
   }
   async function detail(id: string, locale: Locale, snapshotSeq?: number): Promise<Detail> {
+    const startMutationVersion = mutationVersion
+    const startSession = auth.view().session
+    const startDraftSnapshot =
+      id in rejectedReuseDrafts ? JSON.stringify(rejectedReuseDrafts[id]) : undefined
     const mirrorRead = beginMirrorRead(id)
     try {
       const remote = snapshotSeq ? await connected<Remote>(id, 'project_get') : await latestProject(id)
@@ -1039,6 +1486,124 @@ export function engine(
       }
       row.keywords = materials.slice(0, 1500)
       const sourceLineage = extractSourceLineage(remote, id)
+      const pendingAll = !snapshotSeq
+        ? queue.filter(
+            (entry) =>
+              entry.id === id &&
+              !entry.cleanupRejectedOnly &&
+              !entry.lineageOnly,
+          )
+        : []
+      const hasPendingReuseBom = pendingAll.some(
+        (entry) =>
+          entry.discardLineageOnDrop &&
+          typeof entry.patch.materials === 'string' &&
+          entry.patch.materials.length > 0,
+      )
+      const hasQueuedBomCorrection =
+        id in rejectedReuseDrafts &&
+        'materials' in rejectedReuseDrafts[id] &&
+        !hasUnresolvedRejectedRequirements(id) &&
+        pendingAll.some(
+          (entry) => typeof entry.patch.materials === 'string' && entry.patch.materials.length > 0,
+        )
+      const queuedReqDraft: Partial<Fields> = {}
+      const suppressedRejectedReqKeys = new Set<keyof Fields>()
+      if (!snapshotSeq && id in rejectedReuseDrafts) {
+        for (const entry of pendingAll) {
+          for (const [k, val] of Object.entries(entry.patch)) {
+            if (k !== 'materials' && val !== undefined) {
+              Object.assign(queuedReqDraft, { [k]: val })
+              if (k in rejectedReuseDrafts[id]) suppressedRejectedReqKeys.add(k as keyof Fields)
+            }
+          }
+        }
+      }
+      const hasQueuedReqCorrection = Object.keys(queuedReqDraft).length > 0
+      const pendingEntries = seq === null || hasPendingReuseBom || hasQueuedBomCorrection ? pendingAll : []
+      const pendingReuseBomCount = pendingEntries.filter(
+        (entry) =>
+          typeof entry.patch.materials === 'string' &&
+          entry.patch.materials.length > 0 &&
+          !uncertainBomMatchesSnapshot(
+            entry,
+            remote,
+            seq === latest_bom_snapshot?.snapshot_seq ? saved : null,
+            row,
+          ),
+      ).length
+      const pendingReuseDraft: Partial<Fields> | undefined =
+        hasPendingReuseBom || hasQueuedBomCorrection
+          ? Object.assign({}, ...pendingEntries.map((entry) => entry.patch))
+          : hasQueuedReqCorrection
+            ? queuedReqDraft
+            : undefined
+      let rejectedReuseDraft: Partial<Fields> | undefined
+      if (!snapshotSeq && id in rejectedReuseDrafts) {
+        const rawDraft = rejectedReuseDrafts[id]
+        const filtered: Partial<Fields> = {}
+        let droppedMatching = false
+        for (const k of Object.keys(rawDraft) as (keyof Fields)[]) {
+          if (k === 'materials' && hasQueuedBomCorrection) continue
+          if (k !== 'materials' && suppressedRejectedReqKeys.has(k)) continue
+          if (k === 'materials' || JSON.stringify(rawDraft[k]) !== JSON.stringify(fields[k])) {
+            Object.assign(filtered, { [k]: rawDraft[k] })
+          } else {
+            droppedMatching = true
+          }
+        }
+        if (
+          droppedMatching &&
+          mutationVersion === startMutationVersion &&
+          auth.view().session === startSession
+        ) {
+          await serializeRejectedDrafts(async () => {
+            if (
+              mutationVersion !== startMutationVersion ||
+              auth.view().session !== startSession ||
+              (startDraftSnapshot !== undefined &&
+                JSON.stringify(rejectedReuseDrafts[id]) !== startDraftSnapshot)
+            ) {
+              return
+            }
+            const current = rejectedReuseDrafts[id]
+            if (!current) return
+            for (const k of Object.keys(current) as (keyof Fields)[]) {
+              if (
+                k !== 'materials' &&
+                !suppressedRejectedReqKeys.has(k) &&
+                JSON.stringify(current[k]) === JSON.stringify(fields[k])
+              ) {
+                delete current[k]
+              }
+            }
+            if (!Object.keys(current).length) {
+              delete rejectedReuseDrafts[id]
+              delete rejectedReuseLineage[id]
+            }
+            await saveRejectedDraftsCache(true).catch(() => {
+              dirtyRejectedProjects.add(id)
+              rejectedDraftsCacheDirty = true
+            })
+          })
+        }
+        if (Object.keys(filtered).length) {
+          if (hasUnresolvedRejectedRequirements(id)) {
+            const blockedBom = pendingAll
+              .filter(
+                (entry) =>
+                  !entry.uncertainInitialBom &&
+                  typeof entry.patch.materials === 'string' &&
+                  entry.patch.materials.length > 0,
+              )
+              .at(-1)
+            if (blockedBom?.patch.materials !== undefined) {
+              filtered.materials = blockedBom.patch.materials
+            }
+          }
+          rejectedReuseDraft = filtered
+        }
+      }
       return {
         id,
         enclosure: saved?.input?.enclosure_constraints
@@ -1046,6 +1611,9 @@ export function engine(
           : undefined,
         revision: project.record_revision,
         seq,
+        ...(pendingReuseDraft ? { pendingReuseDraft, pendingReuseBomCount } : {}),
+        ...(clearedPendingReuse.has(id) && !pendingReuseDraft ? { pendingReuseCleared: true } : {}),
+        ...(rejectedReuseDraft ? { rejectedReuseDraft } : {}),
         ...(sourceLineage ? { sourceLineage } : {}),
         ...(!snapshotSeq
           ? {
@@ -1163,11 +1731,57 @@ export function engine(
     }
     return project
   }
-  async function write(m: Mutation) {
+  const readPhaseErrors = new WeakSet<Failure>()
+  async function readInWrite<T>(fn: () => Promise<T> | T): Promise<T> {
+    try {
+      return await fn()
+    } catch (error) {
+      if (error instanceof Failure) readPhaseErrors.add(error)
+      throw error
+    }
+  }
+  async function write(m: Pending): Promise<ReturnType<typeof afterWrite> | void> {
     const { id, patch, revision, requestKey, locale } = m
-    const remote = await connected<Remote>(id, 'project_get'),
+    const remote = await readInWrite(() =>
+      patch.materials !== undefined || m.uncertainInitialBom
+        ? latestProject(id)
+        : connected<Remote>(id, 'project_get'),
+    ),
       req = remote.project.requirements
     if (patch.materials !== undefined) {
+      if (
+        m.uncertainInitialBom &&
+        remote.latest_bom_snapshot != null &&
+        remote.latest_bom_snapshot.snapshot_seq !== m.seq
+      ) {
+        const latestSeq = remote.latest_bom_snapshot.snapshot_seq
+        if (latestSeq !== (m.seq ?? 0) + 1 || remote.project.record_revision !== revision) {
+          throw new Failure(409)
+        }
+        let savedSnap = remote.latest_snapshot
+        if (
+          !savedSnap ||
+          (savedSnap.snapshot?.snapshot_seq !== undefined && savedSnap.snapshot.snapshot_seq !== latestSeq)
+        ) {
+          savedSnap = await readInWrite(() =>
+            connected<Saved>(id, 'project_get', { snapshot_seq: latestSeq }),
+          )
+        }
+        const row = projects.find((p) => p.id === id)
+        if (uncertainBomMatchesSnapshot(m, remote, savedSnap, row)) {
+          await refreshMirror(id, remote, savedSnap)
+          if (row) {
+            row.record_revision = remote.project.record_revision
+            row.latest_snapshot_seq = latestSeq
+            row.title = remote.project.title
+          }
+          return {
+            ...afterWrite(m),
+            seq: latestSeq,
+          }
+        }
+        throw new Failure(409)
+      }
       const row = projects.find((p) => p.id === id)!
       const fields = {
         ...blank,
@@ -1181,10 +1795,50 @@ export function engine(
         m.seq !== (remote.latest_bom_snapshot?.snapshot_seq ?? null)
       )
         throw new Failure(409)
-      const conditions = (await capabilities())?.conditionalBom
-        ? { expected_version: revision, expected_snapshot_seq: m.seq }
-        : undefined
+      let preserveCompleteDevice = false
+      const remoteSeq = remote.latest_bom_snapshot?.snapshot_seq ?? null
+      if (remoteSeq !== null) {
+        let savedSnap = remote.latest_snapshot
+        if (
+          !savedSnap ||
+          (savedSnap.snapshot?.snapshot_seq !== undefined && savedSnap.snapshot.snapshot_seq !== remoteSeq)
+        ) {
+          savedSnap = await readInWrite(() =>
+            connected<Saved>(id, 'project_get', { snapshot_seq: remoteSeq }),
+          )
+        }
+        preserveCompleteDevice =
+          !fields.solderless && savedSnap?.input?.require_complete_device === true
+      }
+      const conditions = (await readInWrite(() => capabilities()))?.conditionalBom
+        ? {
+            expected_version: revision,
+            expected_snapshot_seq: m.seq,
+            ...(preserveCompleteDevice ? { require_complete_device: true } : {}),
+          }
+        : preserveCompleteDevice
+          ? { require_complete_device: true }
+          : undefined
+      if (
+        (m.discardLineageOnDrop || m.id in rejectedReuseDrafts || m.id in rejectedReuseLineage) &&
+        (!m.uncertainInitialBom ||
+          m.expectedCompleteDevice !== preserveCompleteDevice ||
+          !m.expectedEstimateInputs)
+      ) {
+        m.uncertainInitialBom = true
+        m.expectedCompleteDevice = preserveCompleteDevice
+        m.expectedEstimateInputs = {
+          country: fields.country || '',
+          qty: fields.qty ?? 1,
+          solderless: Boolean(fields.solderless),
+          budget: fields.budget ? { ...fields.budget } : null,
+        }
+        await storage.set(queueKey, queue)
+      }
       await calculate({ fields, locale, requestKey }, true, id, conditions)
+      row.record_revision = remote.project.record_revision
+      row.latest_snapshot_seq = (m.seq ?? 0) + 1
+      row.title = remote.project.title
       await refreshMirror(id)
       return
     }
@@ -1200,12 +1854,21 @@ export function engine(
       } catch (error) {
         if (!(error instanceof Failure && error.status === 400)) throw error
         // Older Workers reject expected_title. Recheck before the unguarded retry.
-        const current = await connected<Remote>(id, 'project_get')
+        const current = await readInWrite(() => connected<Remote>(id, 'project_get'))
         if (current.project.title !== m.previousTitle) throw new Failure(409)
         await connected(id, 'project_rename', { title: patch.title })
       }
     }
-    if (Object.keys(patch).some((key) => key !== 'title')) {
+    let reqVersion: number | undefined
+    const wroteReq = Object.keys(patch).some((key) => key !== 'title')
+    if (wroteReq) {
+      const preWriteSnapshot: Partial<Fields> = {
+        title: remote.project.title,
+        purpose: req.purpose ?? '',
+        budget: req.budget ?? null,
+        qty: typeof req.quantity === 'number' && Number.isFinite(req.quantity) ? req.quantity : 1,
+        ...assemblyFields(remote, projects.find((p) => p.id === id)),
+      }
       if (patch.country !== undefined || patch.solderless !== undefined)
         req.studio_preferences = {
           ...preferences(remote.project),
@@ -1215,58 +1878,603 @@ export function engine(
       if (patch.budget !== undefined) req.budget = patch.budget
       if (patch.purpose !== undefined) req.purpose = patch.purpose || null
       if (patch.qty !== undefined) req.quantity = patch.qty
-      await connected(id, 'requirements_submit', {
-        requirements: req,
-        expected_version: revision,
-        request_key: requestKey,
+      try {
+        const reqRes = await connected<{ version?: number; revision?: number } | undefined>(
+          id,
+          'requirements_submit',
+          {
+            requirements: req,
+            expected_version: revision,
+            request_key: requestKey,
+          },
+        )
+        if (typeof reqRes?.version === 'number') reqVersion = reqRes.version
+        else if (typeof reqRes?.revision === 'number') reqVersion = reqRes.revision
+      } catch (err) {
+        if (
+          !(
+            err instanceof Failure &&
+            (err.status === 400 || err.status === 413 || err.status === 422 || err.status === 409)
+          ) &&
+          (!m.uncertainReq || !m.preWriteValues)
+        ) {
+          m.uncertainReq = true
+          m.preWriteValues ??= preWriteSnapshot
+          await Promise.resolve()
+            .then(() => storage.set(queueKey, queue))
+            .catch(() => {})
+        }
+        throw err
+      }
+    }
+    const nextRowRevision = wroteReq
+      ? reqVersion ?? Math.max(remote.project.record_revision, revision) + 1
+      : remote.project.record_revision
+    if (wroteReq && activeCreateRevisions.has(requestKey)) {
+      activeCreateRevisions.set(requestKey, {
+        preWrite: Math.max(remote.project.record_revision, revision),
+        ...(reqVersion !== undefined ? { confirmed: reqVersion } : {}),
       })
     }
+    const row = projects.find((p) => p.id === id)
+    if (row) {
+      row.record_revision = nextRowRevision
+      if (remote.latest_bom_snapshot?.snapshot_seq !== undefined) {
+        row.latest_snapshot_seq = remote.latest_bom_snapshot.snapshot_seq
+      }
+      row.title = patch.title ?? remote.project.title
+    }
     await refreshMirror(id)
+    if (wroteReq && reqVersion !== undefined) {
+      return {
+        ...afterWrite(m),
+        revision: nextRowRevision,
+      }
+    }
   }
+  const isPayloadRejectedError = (e: unknown): e is Failure =>
+    e instanceof Failure &&
+    !readPhaseErrors.has(e) &&
+    (e.status === 400 || e.status === 413 || e.status === 422)
   function fail(e: unknown, id?: string) {
     if (e instanceof Failure && e.message === 'connection_revoked_rebind_blocked') sync = { kind: 'revoked' }
     else if (id && e instanceof Failure && e.status === 409) sync = { kind: 'conflict', id }
     else if (e instanceof Failure && (e.status === 429 || e.status >= 500))
       sync = {
         kind: 'offline',
-        pendingCount: queue.filter((m) => projects.some((p) => p.id === m.id)).length,
+        pendingCount: queue.filter(
+          (m) => !m.lineageOnly && !m.cleanupRejectedOnly && projects.some((p) => p.id === m.id),
+        ).length,
       }
     else sync = { kind: 'error' }
   }
+  const hasUnresolvedRejectedRequirements = (id: string) =>
+    id in rejectedReuseDrafts &&
+    Object.keys(rejectedReuseDrafts[id]).some((k) => k !== 'materials')
   let flushInFlight: Promise<Snapshot> | undefined
+  async function flushPendingLineage() {
+    if (!auth.view().canWrite) return
+    const pendingEntries = Object.entries(communityLineage).filter(
+      ([id]) =>
+        !activeCreatingProjects.has(id) &&
+        !unpersistedLineageNonRetryable.has(id) &&
+        !(id in rejectedReuseDrafts && 'materials' in rejectedReuseDrafts[id]) &&
+        !queue.some((entry) => entry.id === id && !entry.lineageOnly && !entry.cleanupRejectedOnly) &&
+        projects.some((p) => p.id === id && !p.deleted_at),
+    )
+    if (!pendingEntries.length) return
+    if (!(await capabilities())?.save) return
+    let lineageChanged = false
+    let cacheChanged = false
+    for (const [id, lineageWire] of pendingEntries) {
+      try {
+        const remote = await latestProject(id)
+        if (id in rejectedReuseDrafts) {
+          const row = projects.find((p) => p.id === id)
+          const req = remote.project.requirements
+          const cloudReqs: Partial<Fields> = {
+            title: remote.project.title,
+            purpose: req.purpose ?? '',
+            budget: req.budget,
+            qty: req.quantity,
+            ...assemblyFields(remote, row),
+          }
+          await serializeRejectedDrafts(async () => {
+            const current = rejectedReuseDrafts[id]
+            if (!current) return
+            let changed = false
+            for (const k of Object.keys(current) as (keyof Fields)[]) {
+              if (k !== 'materials' && JSON.stringify(current[k]) === JSON.stringify(cloudReqs[k])) {
+                delete current[k]
+                changed = true
+              }
+            }
+            if (!Object.keys(current).length) {
+              delete rejectedReuseDrafts[id]
+              delete rejectedReuseLineage[id]
+              changed = true
+            }
+            if (changed) {
+              await saveRejectedDraftsCache(true).catch(() => {
+                dirtyRejectedProjects.add(id)
+                rejectedDraftsCacheDirty = true
+              })
+            }
+          })
+          if (id in rejectedReuseDrafts) continue
+        }
+        const existingCloud = extractCloudLineage(remote)
+        if (existingCloud) {
+          delete communityLineage[id]
+          lineageChanged = true
+          continue
+        }
+        const wb =
+          remote.workbench && typeof remote.workbench === 'object' && 'workbench_revision' in remote.workbench
+            ? remote.workbench
+            : undefined
+        if (!wb) continue
+        const saveRes = await saveWorkbenchInternal({
+          projectId: id,
+          snapshotSeq: remote.latest_bom_snapshot?.snapshot_seq ?? null,
+          revision: remote.project.record_revision,
+          workbenchRevision: wb.workbench_revision,
+          requestKey: `lineage-${id}-${wb.workbench_revision}`,
+          changes: [],
+          extensions: {
+            ...(wb.extensions ?? {}),
+            community_source: lineageWire,
+          },
+        })
+        if (!saveRes.ok) {
+          api.log?.(
+            `flushPendingLineage failed for ${id}: error=${saveRes.error} status=${saveRes.status ?? 'n/a'}`,
+          )
+          if (saveRes.status === 400) {
+            unpersistedLineageNonRetryable.add(id)
+            cacheChanged = true
+          }
+          continue
+        }
+        const confirmed =
+          saveRes.data.workbench &&
+          typeof saveRes.data.workbench === 'object' &&
+          'extensions' in saveRes.data.workbench &&
+          saveRes.data.workbench.extensions &&
+          typeof saveRes.data.workbench.extensions === 'object'
+            ? parseCommunityLineage(
+                (saveRes.data.workbench.extensions as Record<string, unknown>).community_source,
+              )
+            : undefined
+        if (confirmed && confirmed.slug === lineageWire.slug && confirmed.revision === lineageWire.revision) {
+          delete communityLineage[id]
+          lineageChanged = true
+        } else {
+          unpersistedLineageNonRetryable.add(id)
+          cacheChanged = true
+          api.log?.(`flushPendingLineage unconfirmed for ${id}: server did not persist community_source`)
+        }
+      } catch (error) {
+        api.log?.(
+          `flushPendingLineage error for ${id}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    }
+    if (lineageChanged || cacheChanged) {
+      await saveLineageCache()
+      if (lineageChanged) notify()
+    }
+  }
+  function migrateDeferredReuseRejection(id: string) {
+    return serializeRejectedDrafts(async () => {
+      const dropped = queue.filter(
+        (entry) =>
+          entry.id === id &&
+          !entry.lineageOnly &&
+          !entry.cleanupRejectedOnly &&
+          (entry.rejected || entry.discardLineageOnDrop),
+      )
+      const droppedSet = new Set(dropped)
+      const remainingBomCorrection = queue
+        .filter(
+          (entry) =>
+            !droppedSet.has(entry) &&
+            entry.id === id &&
+            !entry.lineageOnly &&
+            !entry.cleanupRejectedOnly &&
+            typeof entry.patch.materials === 'string' &&
+            entry.patch.materials.length > 0,
+        )
+        .at(-1)?.patch.materials
+      const nextDraft: Partial<Fields> = Object.assign(
+        {},
+        rejectedReuseDrafts[id],
+        ...dropped.map((entry) => entry.patch),
+        ...(remainingBomCorrection !== undefined && 'materials' in (rejectedReuseDrafts[id] ?? {})
+          ? [{ materials: remainingBomCorrection }]
+          : []),
+      )
+      const associatedLineage =
+        communityLineage[id] ??
+        rejectedReuseLineage[id] ??
+        dropped.find((entry) => entry.communityLineage)?.communityLineage
+      const nextByProject = { ...rejectedReuseDrafts }
+      if (Object.keys(nextDraft).length) nextByProject[id] = nextDraft
+      else delete nextByProject[id]
+      const nextLineageByProject = { ...rejectedReuseLineage }
+      if (associatedLineage && Object.keys(nextDraft).length) {
+        nextLineageByProject[id] = associatedLineage
+      } else {
+        delete nextLineageByProject[id]
+      }
+      const nextQueue = queue.filter((entry) => !droppedSet.has(entry))
+      const account = accountKey()
+      const key = rejectedDraftsKeyFor(account)
+      if (account && key) {
+        await storage.set(key, {
+          account,
+          byProject: nextByProject,
+          ...(Object.keys(nextLineageByProject).length
+            ? { lineageByProject: nextLineageByProject }
+            : {}),
+          ...(migratedSessionDraftKeys.size ? { migratedSessions: [...migratedSessionDraftKeys] } : {}),
+        })
+      }
+      try {
+        await storage.set(queueKey, nextQueue)
+      } catch (error) {
+        if (account && key) {
+          await Promise.resolve()
+            .then(() =>
+              storage.set(key, {
+                account,
+                byProject: rejectedReuseDrafts,
+                ...(Object.keys(rejectedReuseLineage).length
+                  ? { lineageByProject: rejectedReuseLineage }
+                  : {}),
+                ...(migratedSessionDraftKeys.size
+                  ? { migratedSessions: [...migratedSessionDraftKeys] }
+                  : {}),
+              }),
+            )
+            .catch(() => {})
+        }
+        throw error
+      }
+      rejectedReuseDrafts = nextByProject
+      rejectedReuseLineage = nextLineageByProject
+      rejectedDraftsCacheDirty = false
+      dirtyRejectedProjects.clear()
+      queue = nextQueue
+      if (nextByProject[id] && projects.some((p) => p.id === id && !p.deleted_at)) {
+        expiredProvisionalProjects.delete(id)
+        provisionalProjects.set(id, Math.max(provisionalProjects.get(id) ?? 0, 6))
+      } else {
+        provisionalProjects.delete(id)
+      }
+    })
+  }
+  async function reconcileAccountRejectedDraftsCache(sessionId: string) {
+    const email = typeof auth.view().email === 'string' ? auth.view().email.trim().toLowerCase() : ''
+    const canonicalAccount = email || sessionId
+    const canonicalKey = rejectedDraftsKeyFor(canonicalAccount)
+    if (!canonicalAccount || !canonicalKey) return
+    const wasDirty = rejectedDraftsCacheDirty
+    const diskCanonical = parseRejectedDraftsCache(await storage.get(canonicalKey), canonicalAccount)
+    for (const s of diskCanonical.migratedSessions) migratedSessionDraftKeys.add(s)
+    const sessionKey = email && sessionId && email !== sessionId ? rejectedDraftsKeyFor(sessionId) : ''
+    const alreadyMigrated = Boolean(sessionKey && migratedSessionDraftKeys.has(sessionKey))
+    const diskSession =
+      sessionKey && !alreadyMigrated
+        ? parseRejectedDraftsCache(await storage.get(sessionKey), sessionId)
+        : { byProject: {}, lineageByProject: {}, migratedSessions: [] }
+    const mergedByProject: Record<string, Partial<Fields>> = { ...diskCanonical.byProject }
+    for (const [id, draft] of Object.entries(diskSession.byProject)) {
+      mergedByProject[id] = { ...(mergedByProject[id] ?? {}), ...draft }
+    }
+    if (wasDirty) {
+      for (const id of dirtyRejectedProjects) {
+        if (id in rejectedReuseDrafts) mergedByProject[id] = structuredClone(rejectedReuseDrafts[id])
+        else delete mergedByProject[id]
+      }
+    }
+    for (const [id, draft] of Object.entries(rejectedReuseDrafts)) {
+      if (!(wasDirty && dirtyRejectedProjects.has(id))) {
+        mergedByProject[id] = { ...(mergedByProject[id] ?? {}), ...draft }
+      }
+    }
+    const mergedLineage: Record<string, CommunitySourceLineage> = {
+      ...diskCanonical.lineageByProject,
+      ...diskSession.lineageByProject,
+      ...rejectedReuseLineage,
+    }
+    if (wasDirty) {
+      for (const id of dirtyRejectedProjects) {
+        if (id in rejectedReuseLineage) mergedLineage[id] = structuredClone(rejectedReuseLineage[id])
+        else delete mergedLineage[id]
+      }
+    }
+    restoreRejectedDraftsAndLineage({
+      byProject: mergedByProject,
+      lineageByProject: mergedLineage,
+      migratedSessions: [...migratedSessionDraftKeys],
+    })
+    if (wasDirty) rejectedDraftsCacheDirty = true
+    if (
+      wasDirty ||
+      Object.keys(diskSession.byProject).length ||
+      Object.keys(diskSession.lineageByProject).length ||
+      Object.keys(rejectedReuseDrafts).length > Object.keys(diskCanonical.byProject).length
+    ) {
+      await saveRejectedDraftsCache(true).catch(() => {
+        rejectedDraftsCacheDirty = true
+      })
+    }
+    if (!rejectedDraftsCacheDirty && sessionKey && (Object.keys(diskSession.byProject).length || Object.keys(diskSession.lineageByProject).length || alreadyMigrated)) {
+      const deleted = await Promise.resolve()
+        .then(() => storage.delete(sessionKey))
+        .then(
+          () => true,
+          () => false,
+        )
+      if (deleted) {
+        if (migratedSessionDraftKeys.delete(sessionKey)) {
+          await saveRejectedDraftsCache(true).catch(() => {
+            rejectedDraftsCacheDirty = true
+          })
+        }
+      } else if (!migratedSessionDraftKeys.has(sessionKey)) {
+        migratedSessionDraftKeys.add(sessionKey)
+        await saveRejectedDraftsCache(true).catch(() => {
+          rejectedDraftsCacheDirty = true
+        })
+      }
+    }
+  }
   async function runFlush() {
+    if (sync.kind === 'conflict') {
+      const conflictId = sync.id
+      if (!projects.some((p) => p.id === conflictId && !p.deleted_at)) {
+        sync = { kind: 'idle' }
+      }
+    }
     if (!auth.view().canWrite || sync.kind === 'conflict') return snapshot()
+    const persistedConflict = queue.find(
+      (entry) => entry.conflict && projects.some((p) => p.id === entry.id && !p.deleted_at),
+    )
+    if (persistedConflict) {
+      sync = { kind: 'conflict', id: persistedConflict.id }
+      return snapshot()
+    }
     let wroteAny = false
+    let deferredReuseRejected = false
+    const deferredProjects = new Set<string>()
     while (true) {
-      const m = queue.find((entry) => projects.some((p) => p.id === entry.id && !p.deleted_at))
+      const m = queue.find(
+        (entry) =>
+          !deferredProjects.has(entry.id) &&
+          projects.some((p) => p.id === entry.id && !p.deleted_at) &&
+          !(activeCreatingProjects.has(entry.id) && entry.patch.materials !== undefined) &&
+          !(
+            !entry.lineageOnly &&
+            !entry.cleanupRejectedOnly &&
+            entry.patch.materials !== undefined &&
+            hasUnresolvedRejectedRequirements(entry.id)
+          ) &&
+          ((!entry.lineageOnly && !entry.cleanupRejectedOnly) ||
+            isQueueEntryOwnedByActiveAccount(entry)),
+      )
       if (!m) break
-      wroteAny = true
+      if (
+        !m.cleanupRejectedOnly &&
+        !m.lineageOnly &&
+        !activeCreatingProjects.has(m.id) &&
+        m.rejected &&
+        (m.discardLineageOnDrop ||
+          m.id in rejectedReuseDrafts ||
+          queue.some(
+            (entry) =>
+              entry.id === m.id &&
+              !entry.lineageOnly &&
+              !entry.cleanupRejectedOnly &&
+              entry.discardLineageOnDrop,
+          ))
+      ) {
+        try {
+          mutationVersion++
+          sync = { kind: 'syncing' }
+          await migrateDeferredReuseRejection(m.id)
+          deferredReuseRejected = true
+          continue
+        } catch (e) {
+          fail(e, m.id)
+          if (sync.kind !== 'revoked') await flushPendingLineage()
+          return snapshot()
+        }
+      }
       try {
         mutationVersion++
         sync = { kind: 'syncing' }
-        await write(m)
+        if (m.lineageOnly) {
+          if (
+            m.communityLineage &&
+            !(m.id in communityLineage) &&
+            projects.some((p) => p.id === m.id && !p.deleted_at)
+          ) {
+            communityLineage[m.id] = m.communityLineage
+          }
+          if (m.id in communityLineage) {
+            await saveLineageCache(true)
+          }
+          queue = queue.filter((other) => other !== m)
+          await storage.set(queueKey, queue)
+          continue
+        }
+        if (m.cleanupRejectedOnly) {
+          let needsLineagePersist = false
+          await serializeRejectedDrafts(async () => {
+            if (m.communityLineage && !(m.id in communityLineage)) {
+              communityLineage[m.id] = m.communityLineage
+              needsLineagePersist = true
+            } else if (m.communityLineage && m.id in communityLineage) {
+              needsLineagePersist = true
+            }
+            if (m.id in rejectedReuseDrafts) {
+              const draft = rejectedReuseDrafts[m.id]
+              for (const key of Object.keys(m.patch) as (keyof Fields)[]) {
+                delete draft[key]
+              }
+              if (!Object.keys(draft).length) delete rejectedReuseDrafts[m.id]
+            }
+            if (!rejectedReuseDrafts[m.id] || 'materials' in m.patch) {
+              if (rejectedReuseLineage[m.id] && !(m.id in communityLineage)) {
+                communityLineage[m.id] = rejectedReuseLineage[m.id]
+                needsLineagePersist = true
+              } else if (rejectedReuseLineage[m.id] && m.id in communityLineage) {
+                needsLineagePersist = true
+              }
+              delete rejectedReuseLineage[m.id]
+            }
+            if (needsLineagePersist) {
+              await saveLineageCache(true)
+            }
+            await saveRejectedDraftsCache(true)
+          })
+          queue = queue.filter((other) => other !== m)
+          await storage.set(queueKey, queue)
+          continue
+        }
+        const committedBaseline = await write(m)
+        wroteAny = true
         mutationVersion++
-        queue = queue.filter((other) => other !== m)
-        const baseline = afterWrite(m)
+        const baseline = committedBaseline ?? afterWrite(m)
         for (const entry of queue) if (entry.id === m.id) Object.assign(entry, baseline)
+        const associatedLineage = m.communityLineage ?? rejectedReuseLineage[m.id]
+        let lineageCacheFailed = false
+        if (associatedLineage && !activeCreatingProjects.has(m.id)) {
+          if (!(m.id in communityLineage)) communityLineage[m.id] = associatedLineage
+          try {
+            await saveLineageCache(true)
+          } catch {
+            lineageCacheFailed = true
+          }
+        }
+        if (m.id in rejectedReuseDrafts || m.id in rejectedReuseLineage) {
+          try {
+            await serializeRejectedDrafts(async () => {
+              const prevDraft = rejectedReuseDrafts[m.id]
+              if (prevDraft) {
+                for (const key of Object.keys(m.patch) as (keyof Fields)[]) {
+                  delete prevDraft[key]
+                }
+                if (!Object.keys(prevDraft).length) delete rejectedReuseDrafts[m.id]
+              }
+              if (!rejectedReuseDrafts[m.id] || 'materials' in m.patch) {
+                delete rejectedReuseLineage[m.id]
+              }
+              await saveRejectedDraftsCache(true)
+            })
+          } catch (persistErr) {
+            dirtyRejectedProjects.add(m.id)
+            rejectedDraftsCacheDirty = true
+            m.cleanupRejectedOnly = true
+            m.account = accountKey()
+            if (associatedLineage && !m.communityLineage) {
+              m.communityLineage = associatedLineage
+            }
+            await Promise.resolve()
+              .then(() => storage.set(queueKey, queue))
+              .catch(() => {})
+            throw persistErr
+          }
+        }
+        if (lineageCacheFailed) {
+          m.lineageOnly = true
+          m.account = accountKey()
+          if (associatedLineage && !m.communityLineage) {
+            m.communityLineage = associatedLineage
+          }
+          await Promise.resolve()
+            .then(() => storage.set(queueKey, queue))
+            .catch(() => {})
+          throw new Failure(503)
+        }
+        queue = queue.filter((other) => other !== m)
         await storage.set(queueKey, queue)
       } catch (e) {
-        if (e instanceof Failure && e.status === 400) {
+        const isPayloadRejected = !m.cleanupRejectedOnly && !m.lineageOnly && isPayloadRejectedError(e)
+        if (isPayloadRejected) {
           m.rejected = true
           await storage.set(queueKey, queue)
+          if (
+            !activeCreatingProjects.has(m.id) &&
+            (m.discardLineageOnDrop ||
+              m.id in rejectedReuseDrafts ||
+              queue.some(
+                (entry) =>
+                  entry.id === m.id &&
+                  !entry.lineageOnly &&
+                  !entry.cleanupRejectedOnly &&
+                  entry.discardLineageOnDrop,
+              ))
+          ) {
+            await migrateDeferredReuseRejection(m.id)
+            deferredReuseRejected = true
+            continue
+          }
+        }
+        if (
+          e instanceof Failure &&
+          e.status === 409 &&
+          (m.discardLineageOnDrop || m.id in rejectedReuseDrafts) &&
+          !m.conflict
+        ) {
+          m.conflict = true
+          await storage.set(queueKey, queue)
+        }
+        if (e instanceof Failure && e.status === 404 && provisionalProjects.has(m.id)) {
+          deferredProjects.add(m.id)
+          continue
         }
         fail(e, m.id)
+        if (sync.kind !== 'revoked') {
+          await flushPendingLineage()
+        }
         return snapshot()
       }
     }
-    sync = { kind: 'idle' }
+    const hasBlockedBom = queue.some(
+      (entry) =>
+        projects.some((p) => p.id === entry.id && !p.deleted_at) &&
+        !entry.lineageOnly &&
+        !entry.cleanupRejectedOnly &&
+        entry.patch.materials !== undefined &&
+        hasUnresolvedRejectedRequirements(entry.id),
+    )
+    sync =
+      deferredReuseRejected || hasBlockedBom || deferredProjects.size > 0
+        ? { kind: 'error' }
+        : { kind: 'idle' }
     if (wroteAny) await list()
+    await flushPendingLineage()
+    if (deferredReuseRejected || hasBlockedBom || deferredProjects.size > 0) notify()
     return snapshot()
   }
   function flush(): Promise<Snapshot> {
     if (flushInFlight) {
       return flushInFlight.then(() => {
-        const hasPending = queue.some((entry) => projects.some((p) => p.id === entry.id && !p.deleted_at))
+        const hasPending = queue.some(
+          (entry) =>
+            projects.some((p) => p.id === entry.id && !p.deleted_at) &&
+            !(
+              !entry.lineageOnly &&
+              !entry.cleanupRejectedOnly &&
+              entry.patch.materials !== undefined &&
+              hasUnresolvedRejectedRequirements(entry.id)
+            ) &&
+            ((!entry.lineageOnly && !entry.cleanupRejectedOnly) ||
+              isQueueEntryOwnedByActiveAccount(entry)),
+        )
         if (sync.kind === 'idle' && hasPending) return flush()
         return snapshot()
       })
@@ -1280,13 +2488,18 @@ export function engine(
   async function patch(m: Mutation) {
     requireWrite()
     if (!projects.some((row) => row.id === m.id && !row.deleted_at)) throw new Failure(404)
+    if (m.patch.materials !== undefined) {
+      clearedPendingReuse.delete(m.id)
+    }
     if (!queue.some((entry) => entry.requestKey === m.requestKey)) {
       if (m.patch.title !== undefined && (m.patch.title.trim().length < 2 || m.patch.title.length > 100))
         throw new Failure(400)
       if (m.patch.materials !== undefined && (!m.patch.materials.trim() || m.patch.materials.length > 16000))
         throw new Failure(400)
       mutationVersion++
-      const projectQueue = queue.filter((entry) => entry.id === m.id)
+      const projectQueue = queue.filter(
+        (entry) => entry.id === m.id && !entry.lineageOnly && !entry.cleanupRejectedOnly,
+      )
       const tail = projectQueue.at(-1)
       const first = projectQueue[0]
       // A definitive rejection can be corrected. An uncertain write must keep its original payload and key.
@@ -1297,31 +2510,367 @@ export function engine(
       } else if (
         projectQueue.length > 1 &&
         tail &&
+        !tail.uncertainReq &&
         tail.patch.materials === undefined &&
         m.patch.materials === undefined
       )
         Object.assign(tail.patch, m.patch)
-      else queue.push(structuredClone(m))
+      else {
+        const blockedBomIdx =
+          m.patch.materials === undefined && hasUnresolvedRejectedRequirements(m.id)
+            ? queue.findIndex(
+                (entry) =>
+                  entry.id === m.id &&
+                  !entry.lineageOnly &&
+                  !entry.cleanupRejectedOnly &&
+                  entry.patch.materials !== undefined,
+              )
+            : -1
+        if (blockedBomIdx >= 0) queue.splice(blockedBomIdx, 0, structuredClone(m))
+        else queue.push(structuredClone(m))
+      }
       await storage.set(queueKey, queue)
     }
     return flush()
+  }
+  function discardRejectedDraft({
+    id,
+    fields: targetFields,
+  }: Requests['project.discardRejectedDraft'][0]) {
+    return serializeRejectedDrafts(async () => {
+      const wantDropMaterials = !targetFields?.length || targetFields.includes('materials')
+      const discardedReqKeys = new Set<keyof Fields>(
+        (targetFields?.length
+          ? targetFields
+          : (Object.keys(rejectedReuseDrafts[id] ?? {}) as (keyof Fields)[])
+        ).filter((k) => k !== 'materials'),
+      )
+      const hadRejectedMaterials = Boolean(
+        rejectedReuseDrafts[id] && 'materials' in rejectedReuseDrafts[id],
+      )
+      const isBlockedBomEntry = (entry: Pending) =>
+        entry.id === id &&
+        !entry.lineageOnly &&
+        !entry.cleanupRejectedOnly &&
+        !entry.uncertainInitialBom &&
+        entry.patch.materials !== undefined &&
+        (entry.discardLineageOnDrop || hadRejectedMaterials || hasUnresolvedRejectedRequirements(id))
+      const hasBlockedBom = wantDropMaterials && queue.some(isBlockedBomEntry)
+      const touchesDiscardedReq = (entry: Pending) =>
+        entry.id === id &&
+        !entry.lineageOnly &&
+        !entry.cleanupRejectedOnly &&
+        discardedReqKeys.size > 0 &&
+        Object.keys(entry.patch).some((k) => discardedReqKeys.has(k as keyof Fields))
+      const hasQueuedDiscardedReqs = queue.some(touchesDiscardedReq)
+      if (id in rejectedReuseDrafts || id in rejectedReuseLineage || hasBlockedBom || hasQueuedDiscardedReqs) {
+        const draft = rejectedReuseDrafts[id]
+        const hadRejectedInitialBom = Boolean(
+          (draft && 'materials' in draft) ||
+            queue.some((entry) => isBlockedBomEntry(entry) && entry.discardLineageOnDrop),
+        )
+        const dropMaterials = hadRejectedInitialBom && wantDropMaterials
+        const nextDraft = draft ? { ...draft } : {}
+        if (targetFields?.length) {
+          for (const key of targetFields) delete nextDraft[key]
+        } else {
+          for (const key of Object.keys(nextDraft) as (keyof Fields)[]) delete nextDraft[key]
+        }
+        const nextByProject = { ...rejectedReuseDrafts }
+        if (Object.keys(nextDraft).length) nextByProject[id] = nextDraft
+        else delete nextByProject[id]
+        let nextQueue = queue
+        const updateQueue = hasBlockedBom || hasQueuedDiscardedReqs
+        if (updateQueue) {
+          const builtQueue: Pending[] = []
+          const compensatingRevert: Partial<Fields> = {}
+          let lastUncertainIdx = -1
+          let lastUncertainEntry: Pending | undefined
+          for (const entry of queue) {
+            if (hasBlockedBom && isBlockedBomEntry(entry)) continue
+            if (!touchesDiscardedReq(entry)) {
+              builtQueue.push(entry)
+              continue
+            }
+            if (entry.uncertainReq) {
+              builtQueue.push(entry)
+              lastUncertainIdx = builtQueue.length - 1
+              lastUncertainEntry = entry
+              for (const k of discardedReqKeys) {
+                if (k in entry.patch && entry.preWriteValues && k in entry.preWriteValues) {
+                  Object.assign(compensatingRevert, { [k]: entry.preWriteValues[k] })
+                }
+              }
+              continue
+            }
+            const nextPatch: Partial<Fields> = { ...entry.patch }
+            for (const k of discardedReqKeys) delete nextPatch[k]
+            if (Object.keys(nextPatch).length > 0) {
+              builtQueue.push({
+                ...entry,
+                patch: nextPatch,
+                requestKey: crypto.randomUUID(),
+              })
+            }
+          }
+          if (lastUncertainEntry && Object.keys(compensatingRevert).length > 0 && lastUncertainIdx >= 0) {
+            const baseline = afterWrite(lastUncertainEntry)
+            const revertEntry: Pending = {
+              id,
+              revision: baseline.revision,
+              previousTitle: baseline.previousTitle,
+              seq: baseline.seq,
+              locale: lastUncertainEntry.locale,
+              requestKey: crypto.randomUUID(),
+              patch: compensatingRevert,
+            }
+            builtQueue.splice(lastUncertainIdx + 1, 0, revertEntry)
+          }
+          nextQueue = builtQueue
+          await storage.set(queueKey, nextQueue)
+        }
+        const rollbackQueue = async () => {
+          if (updateQueue) {
+            await Promise.resolve()
+              .then(() => storage.set(queueKey, queue))
+              .catch(() => {})
+          }
+        }
+        const account = accountKey()
+        const key = rejectedDraftsKeyFor(account)
+        const nextLineageByProject = { ...rejectedReuseLineage }
+        const promotedLineage =
+          !dropMaterials && !(id in communityLineage) && rejectedReuseLineage[id] && !nextByProject[id]
+            ? rejectedReuseLineage[id]
+            : undefined
+        if (dropMaterials || !nextByProject[id]) delete nextLineageByProject[id]
+        const prevNonRetryable = [...unpersistedLineageNonRetryable]
+        let nextLineage = communityLineage
+        if (promotedLineage) {
+          nextLineage = { ...communityLineage, [id]: promotedLineage }
+        } else if (dropMaterials && id in communityLineage) {
+          nextLineage = { ...communityLineage }
+          delete nextLineage[id]
+        }
+        let draftsUpdated = false
+        if ((id in rejectedReuseDrafts || id in rejectedReuseLineage) && account && key) {
+          try {
+            await storage.set(key, {
+              account,
+              byProject: nextByProject,
+              ...(Object.keys(nextLineageByProject).length
+                ? { lineageByProject: nextLineageByProject }
+                : {}),
+              ...(migratedSessionDraftKeys.size ? { migratedSessions: [...migratedSessionDraftKeys] } : {}),
+            })
+            draftsUpdated = true
+          } catch (error) {
+            await rollbackQueue()
+            throw error
+          }
+        }
+        if (promotedLineage || (dropMaterials && id in communityLineage)) {
+          const nextNonRetryable = dropMaterials
+            ? prevNonRetryable.filter((other) => other !== id)
+            : prevNonRetryable
+          const session = auth.view().session
+          const lKey = lineageKeyFor(account)
+          if (session && account && lKey) {
+            try {
+              await storage.set(lKey, {
+                account,
+                session,
+                byProject: nextLineage,
+                ...(nextNonRetryable.length ? { nonRetryable: nextNonRetryable } : {}),
+                ...(migratedLineageKeys.size ? { migratedKeys: [...migratedLineageKeys] } : {}),
+              })
+            } catch (error) {
+              if (draftsUpdated && account && key) {
+                await Promise.resolve()
+                  .then(() =>
+                    storage.set(key, {
+                      account,
+                      byProject: rejectedReuseDrafts,
+                      ...(Object.keys(rejectedReuseLineage).length
+                        ? { lineageByProject: rejectedReuseLineage }
+                        : {}),
+                      ...(migratedSessionDraftKeys.size
+                        ? { migratedSessions: [...migratedSessionDraftKeys] }
+                        : {}),
+                    }),
+                  )
+                  .catch(() => {})
+              }
+              await rollbackQueue()
+              throw error
+            }
+          }
+        }
+        if (updateQueue) {
+          queue = nextQueue
+        }
+        if (
+          sync.kind === 'conflict' &&
+          sync.id === id &&
+          !queue.some((entry) => entry.id === id && !entry.lineageOnly && !entry.cleanupRejectedOnly)
+        ) {
+          sync = { kind: 'idle' }
+        }
+        if (promotedLineage) {
+          communityLineage = nextLineage
+        } else if (dropMaterials && id in communityLineage) {
+          communityLineage = nextLineage
+          unpersistedLineageNonRetryable.delete(id)
+        }
+        if (wantDropMaterials && (hadRejectedInitialBom || hasBlockedBom)) {
+          clearedPendingReuse.add(id)
+        }
+        rejectedReuseDrafts = nextByProject
+        rejectedReuseLineage = nextLineageByProject
+        rejectedDraftsCacheDirty = false
+        dirtyRejectedProjects.clear()
+      }
+      return snapshot()
+    })
   }
   async function resolve(id: string, keep: boolean) {
     requireWrite()
     if (sync.kind !== 'conflict' || sync.id !== id) throw new Failure(409)
     mutationVersion++
     if (keep) {
-      const pending = queue.filter((m) => m.id === id)
+      const pending = queue.filter((m) => m.id === id && !m.lineageOnly && !m.cleanupRejectedOnly)
+      if (!pending.length) {
+        sync = { kind: 'idle' }
+        return flush()
+      }
       const cloud = await detail(id, pending[0].locale)
-      for (const entry of pending)
-        Object.assign(entry, {
+      const pendingSet = new Set(pending)
+      const nextQueue = queue.map((entry) => {
+        if (!pendingSet.has(entry)) return entry
+        const nextEntry = structuredClone(entry)
+        delete nextEntry.uncertainInitialBom
+        delete nextEntry.expectedEstimateInputs
+        delete nextEntry.uncertainReq
+        delete nextEntry.preWriteValues
+        delete nextEntry.conflict
+        Object.assign(nextEntry, {
           revision: cloud.revision,
           seq: cloud.seq,
           previousTitle: cloud.fields.title,
           requestKey: crypto.randomUUID(),
         })
-    } else queue = queue.filter((m) => m.id !== id)
-    await storage.set(queueKey, queue)
+        return nextEntry
+      })
+      await storage.set(queueKey, nextQueue)
+      queue = nextQueue
+    } else {
+      const dropLineage =
+        queue.some(
+          (m) =>
+            m.id === id &&
+            !m.lineageOnly &&
+            !m.cleanupRejectedOnly &&
+            m.discardLineageOnDrop &&
+            m.patch.materials !== undefined,
+        ) || Boolean(rejectedReuseDrafts[id] && 'materials' in rejectedReuseDrafts[id])
+      const prevQueue = [...queue]
+      const hadRejectedDraft = id in rejectedReuseDrafts
+      const prevRejectedDraft = hadRejectedDraft
+        ? structuredClone(rejectedReuseDrafts[id])
+        : undefined
+      const hadRejectedLineage = id in rejectedReuseLineage
+      const prevRejectedLineage = hadRejectedLineage
+        ? structuredClone(rejectedReuseLineage[id])
+        : undefined
+      const hadCommunityLineage = id in communityLineage
+      const prevCommunityLineage = hadCommunityLineage
+        ? structuredClone(communityLineage[id])
+        : undefined
+      const prevNonRetryable = unpersistedLineageNonRetryable.has(id)
+      const prevDirty = rejectedDraftsCacheDirty
+      const prevSync = sync
+      const prevClearedPendingReuse = clearedPendingReuse.has(id)
+      const rollbackResolveDiscard = async () => {
+        queue = prevQueue
+        sync = prevSync
+        if (prevClearedPendingReuse) clearedPendingReuse.add(id)
+        else clearedPendingReuse.delete(id)
+        const nextDrafts = { ...rejectedReuseDrafts }
+        if (hadRejectedDraft && prevRejectedDraft) nextDrafts[id] = prevRejectedDraft
+        else delete nextDrafts[id]
+        rejectedReuseDrafts = nextDrafts
+        const nextRejectedLineage = { ...rejectedReuseLineage }
+        if (hadRejectedLineage && prevRejectedLineage) nextRejectedLineage[id] = prevRejectedLineage
+        else delete nextRejectedLineage[id]
+        rejectedReuseLineage = nextRejectedLineage
+        const nextCommunity = { ...communityLineage }
+        if (hadCommunityLineage && prevCommunityLineage) nextCommunity[id] = prevCommunityLineage
+        else delete nextCommunity[id]
+        communityLineage = nextCommunity
+        if (prevNonRetryable) unpersistedLineageNonRetryable.add(id)
+        else unpersistedLineageNonRetryable.delete(id)
+        rejectedDraftsCacheDirty = prevDirty
+        if (prevDirty) dirtyRejectedProjects.add(id)
+        await saveRejectedDraftsCache(true).catch(() => {
+          dirtyRejectedProjects.add(id)
+          rejectedDraftsCacheDirty = true
+        })
+        await saveLineageCache(true).catch(() => {})
+      }
+      if (dropLineage) {
+        const nextQueue = queue.filter((m) => m.id !== id)
+        try {
+          queue = nextQueue
+          await discardRejectedDraft({ id })
+          if (id in communityLineage) {
+            const nextLineage = { ...communityLineage }
+            delete nextLineage[id]
+            const nextNonRetryable = [...unpersistedLineageNonRetryable].filter((other) => other !== id)
+            const session = auth.view().session
+            const account = accountKey()
+            const lKey = lineageKeyFor(account)
+            if (session && account && lKey) {
+              await storage.set(lKey, {
+                account,
+                session,
+                byProject: nextLineage,
+                ...(nextNonRetryable.length ? { nonRetryable: nextNonRetryable } : {}),
+                ...(migratedLineageKeys.size ? { migratedKeys: [...migratedLineageKeys] } : {}),
+              })
+            }
+            communityLineage = nextLineage
+            unpersistedLineageNonRetryable.delete(id)
+          }
+          await storage.set(queueKey, nextQueue)
+        } catch (error) {
+          await rollbackResolveDiscard()
+          throw error
+        }
+        provisionalProjects.delete(id)
+        clearedPendingReuse.add(id)
+      } else {
+        const nextQueue = queue.filter((m) => m.id !== id || Boolean(m.lineageOnly))
+        try {
+          if (!(id in communityLineage) && rejectedReuseLineage[id]) {
+            communityLineage = { ...communityLineage, [id]: rejectedReuseLineage[id] }
+            await saveLineageCache(true)
+          }
+          const nonBomFields = Object.keys(rejectedReuseDrafts[id] ?? {}).filter(
+            (k): k is keyof Fields => k !== 'materials',
+          )
+          queue = nextQueue
+          if (nonBomFields.length) {
+            await discardRejectedDraft({ id, fields: nonBomFields })
+          }
+          await storage.set(queueKey, nextQueue)
+        } catch (error) {
+          await rollbackResolveDiscard()
+          throw error
+        }
+        if (!rejectedReuseDrafts[id]) provisionalProjects.delete(id)
+        clearedPendingReuse.add(id)
+      }
+    }
     sync = { kind: 'idle' }
     return flush()
   }
@@ -1348,8 +2897,101 @@ export function engine(
       if (!applied || auth.view().session !== startSession || mutationVersion !== startMutationVersion) {
         return snapshot()
       }
+      {
+        const email = typeof auth.view().email === 'string' ? auth.view().email.trim().toLowerCase() : ''
+        const canonicalAccount = email || startSession
+        const canonicalKey = lineageKeyFor(canonicalAccount)
+        if (canonicalAccount && canonicalKey) {
+          const diskCanonical = parseLineageCache(await storage.get(canonicalKey), canonicalAccount)
+          for (const k of diskCanonical.migratedKeys) migratedLineageKeys.add(k)
+          const sessionKey = email && startSession && email !== startSession ? lineageKeyFor(startSession) : ''
+          const sessionAlreadyMigrated = Boolean(sessionKey && migratedLineageKeys.has(sessionKey))
+          const legacyAlreadyMigrated = migratedLineageKeys.has(lineageKey)
+          const diskSession =
+            sessionKey && !sessionAlreadyMigrated
+              ? parseLineageCache(await storage.get(sessionKey), startSession)
+              : { byProject: {}, nonRetryable: [], migratedKeys: [] }
+          const diskLegacy = !legacyAlreadyMigrated
+            ? parseLineageCache(await storage.get(lineageKey), startSession)
+            : { byProject: {}, nonRetryable: [], migratedKeys: [] }
+          const mergedLineage = {
+            ...diskCanonical.byProject,
+            ...diskLegacy.byProject,
+            ...diskSession.byProject,
+            ...communityLineage,
+          }
+          const hasChanges =
+            Object.keys(diskSession.byProject).length > 0 ||
+            Object.keys(diskLegacy.byProject).length > 0 ||
+            Object.keys(mergedLineage).length > Object.keys(communityLineage).length ||
+            Object.keys(communityLineage).length > Object.keys(diskCanonical.byProject).length
+          communityLineage = mergedLineage
+          for (const id of [...diskCanonical.nonRetryable, ...diskLegacy.nonRetryable, ...diskSession.nonRetryable]) {
+            if (id in communityLineage) unpersistedLineageNonRetryable.add(id)
+          }
+          const savedCanonical = hasChanges
+            ? await saveLineageCache(true).then(
+                () => true,
+                () => false,
+              )
+            : true
+          if (savedCanonical) {
+            let markersChanged = false
+            if (sessionKey && (Object.keys(diskSession.byProject).length > 0 || sessionAlreadyMigrated)) {
+              const deleted = await Promise.resolve()
+                .then(() => storage.delete(sessionKey))
+                .then(
+                  () => true,
+                  () => false,
+                )
+              if (deleted) {
+                if (migratedLineageKeys.delete(sessionKey)) markersChanged = true
+              } else if (!migratedLineageKeys.has(sessionKey)) {
+                migratedLineageKeys.add(sessionKey)
+                markersChanged = true
+              }
+            }
+            if (Object.keys(diskLegacy.byProject).length > 0 || legacyAlreadyMigrated) {
+              const deleted = await Promise.resolve()
+                .then(() => storage.delete(lineageKey))
+                .then(
+                  () => true,
+                  () => false,
+                )
+              if (deleted) {
+                if (migratedLineageKeys.delete(lineageKey)) markersChanged = true
+              } else if (!migratedLineageKeys.has(lineageKey)) {
+                migratedLineageKeys.add(lineageKey)
+                markersChanged = true
+              }
+            }
+            if (markersChanged) {
+              await saveLineageCache(true).catch(() => {})
+            }
+          }
+        }
+      }
+      await serializeRejectedDrafts(async () => {
+        await reconcileAccountRejectedDraftsCache(startSession)
+        if (rejectedDraftsCacheDirty) {
+          await saveRejectedDraftsCache(true).catch(() => {
+            rejectedDraftsCacheDirty = true
+          })
+        }
+      })
       last = now()
-      if (sync.kind !== 'conflict' && !queue.length && mutationVersion === startMutationVersion) {
+      const persistedConflict = queue.find(
+        (entry) => entry.conflict && projects.some((p) => p.id === entry.id && !p.deleted_at),
+      )
+      const currentConflictId = sync.kind === 'conflict' ? sync.id : ''
+      if (persistedConflict) {
+        sync = { kind: 'conflict', id: persistedConflict.id }
+      } else if (
+        currentConflictId &&
+        !projects.some((p) => p.id === currentConflictId && !p.deleted_at)
+      ) {
+        sync = { kind: 'idle' }
+      } else if (sync.kind !== 'conflict' && !queue.length && mutationVersion === startMutationVersion) {
         sync = { kind: 'idle' }
       }
       notify()
@@ -1357,7 +2999,13 @@ export function engine(
         openId = (await claim()).id
         if (sync.kind !== 'idle') return snapshot()
       }
-      return queue.length ? await flush() : snapshot()
+      const hasRetryableLineage = Object.keys(communityLineage).some(
+        (id) =>
+          !unpersistedLineageNonRetryable.has(id) &&
+          !(id in rejectedReuseDrafts && 'materials' in rejectedReuseDrafts[id]) &&
+          projects.some((p) => p.id === id && !p.deleted_at),
+      )
+      return queue.length || hasRetryableLineage ? await flush() : snapshot()
     } catch (e) {
       fail(e)
       return snapshot()
@@ -1398,37 +3046,295 @@ export function engine(
     await auth.retryPersist?.()
     return await refresh(true)
   }
-  async function create(draft: Draft) {
+  async function create(
+    draft: Draft,
+    hooks?: {
+      onCreated?: (id: string) => void
+      onReqCommitted?: (revision: number) => void
+      onBomAttempt?: (baseRevision: number) => void
+      onBomCommitted?: () => void
+      communityLineage?: CommunitySourceLineage
+    },
+  ) {
     requireWrite()
+    const createSession = auth.view().session
     mutationVersion++
     const { fields, requestKey, locale } = draft
     const { project_id: id, connection_id } = await call<{ project_id: string; connection_id: string }>(
       'project_create',
       { title: fields.title, request_key: requestKey },
     )
-    connections[id] = connection_id
-    await list()
-    const project = await detail(id, locale)
-    const m = {
-      id,
-      revision: project.revision,
-      previousTitle: fields.title,
-      seq: null,
-      locale,
-      requestKey: requestKey + '-req',
+    if (auth.view().session !== createSession) throw new Failure(401)
+    if (hooks?.onCreated) {
+      expiredProvisionalProjects.delete(id)
+      provisionalProjects.set(id, 6)
+      activeCreatingProjects.add(id)
     }
-    await patch({
-      ...m,
-      patch: {
+    try {
+      hooks?.onCreated?.(id)
+      connections[id] = connection_id
+      const reqPatch = {
         purpose: fields.purpose,
         country: fields.country,
         qty: fields.qty,
         budget: fields.budget,
         solderless: fields.solderless,
-      },
-    })
-    if (fields.materials && sync.kind === 'idle') await calculate(draft, true, id)
-    return detail(id, locale)
+      }
+      const reqRequestKey = requestKey + '-req'
+      const preQueuedBom = Boolean(hooks?.communityLineage && fields.materials)
+      let preQueuedReqEntry: Pending | undefined
+      let preQueuedBomEntry: Pending | undefined
+      if (preQueuedBom) {
+        clearedPendingReuse.delete(id)
+        if (!projects.some((p) => p.id === id)) {
+          projects.unshift({
+            id,
+            title: fields.title,
+            deleted_at: null,
+            archived_at: null,
+            updated_at: new Date(now()).toISOString(),
+            record_revision: 1,
+            shipping_country: null,
+            budget: null,
+            quantity: 1,
+            solderless_hint: false,
+            latest_snapshot_seq: null,
+            keywords: fields.materials.slice(0, 1500),
+          })
+          await cache()
+        }
+        const addedEntries: Pending[] = []
+        if (!queue.some((entry) => entry.requestKey === reqRequestKey)) {
+          preQueuedReqEntry = {
+            id,
+            revision: 1,
+            previousTitle: fields.title,
+            seq: null,
+            locale,
+            requestKey: reqRequestKey,
+            discardLineageOnDrop: true,
+            communityLineage: hooks!.communityLineage,
+            patch: reqPatch,
+          }
+          queue.push(preQueuedReqEntry)
+          addedEntries.push(preQueuedReqEntry)
+        }
+        if (!queue.some((entry) => entry.requestKey === requestKey)) {
+          preQueuedBomEntry = {
+            id,
+            revision: 1,
+            previousTitle: fields.title,
+            seq: null,
+            locale,
+            requestKey,
+            discardLineageOnDrop: true,
+            communityLineage: hooks!.communityLineage,
+            patch: { materials: fields.materials },
+          }
+          queue.push(preQueuedBomEntry)
+          addedEntries.push(preQueuedBomEntry)
+        }
+        try {
+          await storage.set(queueKey, queue)
+        } catch (err) {
+          if (addedEntries.length) {
+            const addedSet = new Set(addedEntries)
+            queue = queue.filter((entry) => !addedSet.has(entry))
+          }
+          throw err
+        }
+      }
+      await readInWrite(() => list()).catch((e) => {
+        if (hooks?.onCreated && e instanceof Failure && (e.status === 408 || e.status === 429 || e.status >= 500))
+          return
+        throw e
+      })
+      if (hooks?.onCreated && !projects.some((p) => p.id === id)) {
+        projects.unshift({
+          id,
+          title: fields.title,
+          deleted_at: null,
+          archived_at: null,
+          updated_at: new Date(now()).toISOString(),
+          record_revision: 1,
+          shipping_country: null,
+          budget: null,
+          quantity: 1,
+          solderless_hint: false,
+          latest_snapshot_seq: null,
+          keywords: fields.materials.slice(0, 1500),
+        })
+        await cache()
+      }
+      const project = await readInWrite(() => detail(id, locale)).catch((e) => {
+        if (
+          hooks?.onCreated &&
+          e instanceof Failure &&
+          (e.status === 404 || e.status === 408 || e.status === 429 || e.status >= 500)
+        ) {
+          return {
+            id,
+            revision: 1,
+            seq: null,
+            fields: { ...fields },
+            impact: [],
+            history: [],
+          } satisfies Detail
+        }
+        throw e
+      })
+      const m = {
+        id,
+        revision: project.revision,
+        previousTitle: project.fields.title || fields.title,
+        seq: null,
+        locale,
+        requestKey: reqRequestKey,
+        ...(hooks?.communityLineage
+          ? { discardLineageOnDrop: true, communityLineage: hooks.communityLineage }
+          : {}),
+      }
+      activeCreateRevisions.set(m.requestKey, undefined)
+      let reqState: { preWrite: number; confirmed?: number } | undefined
+      if (preQueuedBom) {
+        let queueUpdated = false
+        for (const entry of [preQueuedReqEntry, preQueuedBomEntry]) {
+          if (!entry) continue
+          if (entry.revision !== project.revision || entry.previousTitle !== m.previousTitle) {
+            entry.revision = project.revision
+            entry.previousTitle = m.previousTitle
+            queueUpdated = true
+          }
+        }
+        if (queueUpdated) {
+          await storage.set(queueKey, queue)
+        }
+        try {
+          await flush()
+        } finally {
+          reqState = activeCreateRevisions.get(m.requestKey)
+          activeCreateRevisions.delete(m.requestKey)
+          if (reqState) {
+            hooks?.onReqCommitted?.(reqState.confirmed ?? reqState.preWrite + 1)
+          }
+        }
+      } else {
+        try {
+          await patch({
+            ...m,
+            patch: reqPatch,
+          })
+        } finally {
+          reqState = activeCreateRevisions.get(m.requestKey)
+          activeCreateRevisions.delete(m.requestKey)
+          if (reqState) {
+            hooks?.onReqCommitted?.(reqState.confirmed ?? reqState.preWrite + 1)
+          }
+        }
+      }
+      const resolvedReqRevision = reqState
+        ? reqState.confirmed ?? reqState.preWrite + 1
+        : undefined
+      const hasPendingReq = queue.some((entry) => entry.id === id && entry.requestKey === m.requestKey)
+      if (fields.materials && !hasPendingReq) {
+        const baseRevision =
+          resolvedReqRevision ??
+          projects.find((p) => p.id === id)?.record_revision ??
+          afterWrite({ ...m, patch: reqPatch }).revision
+        hooks?.onBomAttempt?.(baseRevision)
+        const pendingBomEntry = queue.find((entry) => entry.id === id && entry.requestKey === requestKey)
+        if (pendingBomEntry) {
+          pendingBomEntry.revision = baseRevision
+          pendingBomEntry.uncertainInitialBom = true
+          pendingBomEntry.expectedCompleteDevice = false
+          pendingBomEntry.expectedEstimateInputs = {
+            country: fields.country || '',
+            qty: fields.qty ?? 1,
+            solderless: Boolean(fields.solderless),
+            budget: fields.budget ? { ...fields.budget } : null,
+          }
+          await storage.set(queueKey, queue)
+        }
+        const cond = (await capabilities())?.conditionalBom
+          ? {
+              expected_version: baseRevision,
+              expected_snapshot_seq: null,
+            }
+          : undefined
+        try {
+          await calculate(draft, true, id, cond)
+        } catch (bomError) {
+          if (pendingBomEntry) {
+            if (isPayloadRejectedError(bomError)) {
+              pendingBomEntry.rejected = true
+              await Promise.resolve()
+                .then(() => storage.set(queueKey, queue))
+                .catch(() => {})
+              await migrateDeferredReuseRejection(id)
+              sync = { kind: 'error' }
+            } else if (bomError instanceof Failure) {
+              if (bomError.status === 409) {
+                pendingBomEntry.conflict = true
+                await Promise.resolve()
+                  .then(() => storage.set(queueKey, queue))
+                  .catch(() => {})
+              }
+              fail(bomError, id)
+            }
+          }
+          throw bomError
+        }
+        if (auth.view().session !== createSession) throw new Failure(401)
+        let lineageSaved = !(hooks?.communityLineage && !(id in communityLineage))
+        if (hooks?.communityLineage && !(id in communityLineage)) {
+          communityLineage[id] = hooks.communityLineage
+          lineageSaved = await saveLineageCache(true).then(
+            () => true,
+            () => false,
+          )
+        }
+        if (auth.view().session !== createSession) throw new Failure(401)
+        const row = projects.find((p) => p.id === id)
+        if (row && row.latest_snapshot_seq === null) row.latest_snapshot_seq = 1
+        hooks?.onBomCommitted?.()
+        if (pendingBomEntry) {
+          if (lineageSaved) {
+            const nextQueue = queue.filter((entry) => entry !== pendingBomEntry)
+            try {
+              await storage.set(queueKey, nextQueue)
+              queue = nextQueue
+            } catch {
+              pendingBomEntry.lineageOnly = true
+              pendingBomEntry.account = accountKey()
+              delete pendingBomEntry.uncertainInitialBom
+              await Promise.resolve()
+                .then(() => storage.set(queueKey, queue))
+                .catch(() => {})
+            }
+          } else {
+            pendingBomEntry.lineageOnly = true
+            pendingBomEntry.account = accountKey()
+            delete pendingBomEntry.uncertainInitialBom
+            await Promise.resolve()
+              .then(() => storage.set(queueKey, queue))
+              .catch(() => {})
+          }
+        }
+      }
+      return await detail(id, locale)
+    } catch (error) {
+      activeCreateRevisions.delete(`${requestKey}-req`)
+      if (
+        !queue.some((entry) => entry.id === id && !entry.lineageOnly && !entry.cleanupRejectedOnly) &&
+        !(id in rejectedReuseDrafts) &&
+        !(error instanceof Failure && (error.status === 429 || error.status >= 500))
+      ) {
+        provisionalProjects.delete(id)
+      }
+      throw error
+    } finally {
+      activeCreatingProjects.delete(id)
+    }
   }
   async function archive(id: string, archived: boolean) {
     requireWrite()
@@ -1456,12 +3362,13 @@ export function engine(
   }
   async function moveToTrash({ id }: Requests['project.moveToTrash'][0]) {
     requireWrite()
-    if (queue.some((m) => m.id === id)) throw new Failure(409)
+    if (queue.some((m) => m.id === id && !m.lineageOnly && !m.cleanupRejectedOnly)) throw new Failure(409)
     const unboundWorkspaceId = links[id] ?? null
     const result = await call<{ deleted_at: string; purge_after: string }>('project_delete', {
       project_id: id,
     })
     mutationVersion++
+    provisionalProjects.delete(id)
     delete connections[id]
     const row = projects.find((p) => p.id === id)
     if (row)
@@ -1480,6 +3387,7 @@ export function engine(
     requireWrite()
     await call('project_restore', { project_id: id })
     mutationVersion++
+    provisionalProjects.delete(id)
     delete connections[id]
     await list()
     await work().catch(() => {})
@@ -1499,6 +3407,22 @@ export function engine(
       delete communityLineage[id]
       await saveLineageCache()
     }
+    if (id in rejectedReuseDrafts || id in rejectedReuseLineage) {
+      delete rejectedReuseDrafts[id]
+      delete rejectedReuseLineage[id]
+      await saveRejectedDraftsCache(true).catch(() => {
+        dirtyRejectedProjects.add(id)
+        rejectedDraftsCacheDirty = true
+      })
+    }
+    const prevQueueLen = queue.length
+    queue = queue.filter((m) => m.id !== id)
+    if (queue.length !== prevQueueLen) {
+      await Promise.resolve()
+        .then(() => storage.set(queueKey, queue))
+        .catch(() => {})
+    }
+    provisionalProjects.delete(id)
     mutationVersion++
     await list()
     return snapshot()
@@ -1506,29 +3430,89 @@ export function engine(
   async function emptyTrash({ confirm }: Requests['projects.emptyTrash'][0]) {
     requireWrite()
     if (confirm !== true || !send) throw new Failure(400)
+    const trashedIds = new Set(projects.filter((p) => p.deleted_at).map((p) => p.id))
     let purgedCount = 0,
       failedCount = 0,
       remainingCount = 0
-    for (let page = 0; page < 10; page++) {
-      const r = await auth.authorize((token) =>
-        send<{ purged_count: number; failed_count: number; remaining_count: number }>(
-          '/api/studio/trash/empty',
-          { confirm },
-          token,
-        ),
-      )
-      purgedCount += r.purged_count
-      failedCount += r.failed_count
-      remainingCount = r.remaining_count
-      if (!remainingCount || failedCount) break
+    let emptyErr: unknown
+    try {
+      for (let page = 0; page < 10; page++) {
+        const r = await auth.authorize((token) =>
+          send<{ purged_count: number; failed_count: number; remaining_count: number }>(
+            '/api/studio/trash/empty',
+            { confirm },
+            token,
+          ),
+        )
+        purgedCount += r.purged_count
+        failedCount += r.failed_count
+        remainingCount = r.remaining_count
+        if (!remainingCount || failedCount) break
+      }
+    } catch (error) {
+      emptyErr = error
     }
+    if (emptyErr && !purgedCount) throw emptyErr
     mutationVersion++
-    await list()
+    let listErr: unknown
+    try {
+      await list()
+    } catch (error) {
+      listErr = error
+    }
+    const liveIds = new Set(projects.map((p) => p.id))
+    const purgedIds = listErr
+      ? !emptyErr && !remainingCount && !failedCount
+        ? trashedIds
+        : new Set<string>()
+      : new Set([...trashedIds].filter((id) => !liveIds.has(id)))
+    let lineagePruned = false
+    for (const id of Object.keys(communityLineage)) {
+      if (purgedIds.has(id)) {
+        delete communityLineage[id]
+        unpersistedLineageNonRetryable.delete(id)
+        lineagePruned = true
+      }
+    }
+    if (lineagePruned) await saveLineageCache()
+    let draftsPruned = false
+    for (const id of Object.keys(rejectedReuseDrafts)) {
+      if (purgedIds.has(id)) {
+        delete rejectedReuseDrafts[id]
+        draftsPruned = true
+      }
+    }
+    for (const id of Object.keys(rejectedReuseLineage)) {
+      if (purgedIds.has(id)) {
+        delete rejectedReuseLineage[id]
+        draftsPruned = true
+      }
+    }
+    if (draftsPruned) {
+      await saveRejectedDraftsCache(true).catch(() => {
+        for (const id of purgedIds) dirtyRejectedProjects.add(id)
+        rejectedDraftsCacheDirty = true
+      })
+    }
+    if (purgedIds.size) {
+      const prevLen = queue.length
+      queue = queue.filter((m) => !purgedIds.has(m.id))
+      if (queue.length !== prevLen) {
+        await Promise.resolve()
+          .then(() => storage.set(queueKey, queue))
+          .catch(() => {})
+      }
+      for (const id of purgedIds) provisionalProjects.delete(id)
+    }
+    if (emptyErr) throw emptyErr
+    if (listErr) throw listErr
     return { snapshot: snapshot(), purgedCount, failedCount, remainingCount }
   }
   async function remember(agent: AgentKind) {
     preferredAgent = agent
-    await Promise.resolve(storage.set(preferredKey, agent)).catch(() => {})
+    await Promise.resolve()
+      .then(() => storage.set(preferredKey, agent))
+      .catch(() => {})
   }
   async function createAndLink(v: Requests['workspace.createAndLink'][0]) {
     const repo = gitProjects.find((p) => p.id === v.gitProjectId)
@@ -2025,9 +4009,22 @@ export function engine(
     projectId,
     locale,
   }: Requests['bom.syncToRepo'][0]): Promise<Requests['bom.syncToRepo'][1]> {
-    const { fields } = await detail(projectId, locale)
-    if (!fields.materials.trim()) throw new Failure(400)
-    const csv = bomCsv(fields.materials),
+    const hasPendingBomOrConflict =
+      (sync.kind === 'conflict' && sync.id === projectId) ||
+      queue.some(
+        (entry) =>
+          entry.id === projectId &&
+          !entry.lineageOnly &&
+          !entry.cleanupRejectedOnly &&
+          (entry.patch.materials !== undefined || entry.conflict),
+      ) ||
+      Boolean(rejectedReuseDrafts[projectId]?.materials)
+    if (hasPendingBomOrConflict) throw new Failure(409)
+    const { fields, pendingReuseDraft } = await detail(projectId, locale)
+    if (pendingReuseDraft?.materials) throw new Failure(409)
+    const materials = fields.materials
+    if (!materials.trim()) throw new Failure(400)
+    const csv = bomCsv(materials),
       workspaceId = links[projectId]
     const written = await workspaceFile(workspaceInfo.get(workspaceId), csvPath, { write: csv }).catch(
       () => false,
@@ -2134,10 +4131,13 @@ export function engine(
   ): Promise<Requests['community.reuse'][1]> {
     if (!auth.view().session) return { ok: false, error: 'sign_in_required' }
     if (!auth.view().canWrite) return { ok: false, error: 'missing_project_write_scope' }
+    const startSession = auth.view().session
+    const sessionChanged = () => auth.view().session !== startSession
     const slug = v.slug.trim()
     if (!slug) return { ok: false, error: 'not_found' }
     const requestedRevision = v.revision.trim()
     const lookup = await searchCommunity({ slug })
+    if (sessionChanged()) return { ok: false, error: 'sign_in_required' }
     if (!lookup.ok) return { ok: false, error: lookup.error === 'not_found' ? 'not_found' : 'unavailable' }
     const sol = lookup.solutions[0]
     if (!sol) return { ok: false, error: 'not_found' }
@@ -2171,55 +4171,44 @@ export function engine(
         ? `复用自社区方案 ${authoritativeSlug}@${revTag}`
         : `Reused from community solution ${authoritativeSlug}@${revTag}`
     const purpose = summary ? `${lineage} — ${summary}`.slice(0, 480) : lineage
-    try {
-      let created = await create({
-        fields: {
-          ...blank,
-          title: safeTitle,
-          purpose,
-          country: defaultCountry,
-          qty: 1,
-          materials,
-        },
-        locale: v.locale,
-        requestKey: v.requestKey,
-      })
-      const pendingForProject = queue.some((entry) => entry.id === created.id)
-      const bomPersisted =
-        sync.kind === 'idle' &&
-        !pendingForProject &&
-        (created.seq !== null || Boolean(created.fields.materials.trim()))
-      if (!bomPersisted) {
-        if (
-          pendingForProject &&
-          !queue.some((entry) => entry.id === created.id && entry.patch.materials !== undefined)
-        ) {
-          queue.push({
-            id: created.id,
-            revision: created.revision,
-            previousTitle: created.fields.title,
-            seq: created.seq,
-            locale: v.locale,
-            requestKey: v.requestKey + '-bom',
-            patch: { materials },
-          })
-          await storage.set(queueKey, queue)
-          if (sync.kind === 'offline') {
-            sync = {
-              kind: 'offline',
-              pendingCount: queue.filter((entry) => projects.some((p) => p.id === entry.id)).length,
-            }
-          }
-          notify()
-        }
-        return { ok: false, error: 'unavailable' }
+    const draftFields: Fields = {
+      ...blank,
+      title: safeTitle,
+      purpose,
+      country: defaultCountry,
+      qty: 1,
+      materials,
+    }
+    const lineageWire: CommunitySourceLineage = {
+      slug: authoritativeSlug,
+      revision: authoritativeRevision,
+      revision_label: (sol.revision_label || authoritativeRevision).trim(),
+      reused_at: new Date(now()).toISOString(),
+    }
+    let createdProjectId: string | null = null
+    let reqCommittedRevision: number | null = null
+    let bomAttempted = false
+    let bomBaseRevision: number | null = null
+    let bomCommitted = false
+    const hasDefinitiveFailure = (id: string) =>
+      queue.some((entry) => entry.id === id && !entry.lineageOnly && !entry.cleanupRejectedOnly && entry.rejected)
+    function buildLocalFallbackDetail(id: string): Detail {
+      const row = projects.find((p) => p.id === id)
+      return {
+        id,
+        revision: Math.max(row?.record_revision ?? 1, bomBaseRevision ?? reqCommittedRevision ?? 1),
+        seq: row?.latest_snapshot_seq ?? (bomCommitted ? 1 : null),
+        incompleteDetail: true,
+        fields: { ...draftFields },
+        impact: [],
+        history: [],
       }
-      const lineageWire: CommunitySourceLineage = {
-        slug: authoritativeSlug,
-        revision: authoritativeRevision,
-        revision_label: (sol.revision_label || authoritativeRevision).trim(),
-        reused_at: new Date(now()).toISOString(),
-      }
+    }
+    async function persistCommunityLineageAndReturn(
+      initialCreated: Detail,
+    ): Promise<Requests['community.reuse'][1]> {
+      if (sessionChanged()) return { ok: false, error: 'sign_in_required' }
+      let created = initialCreated
       let persistedInCloud = false
       if (
         created.workbench &&
@@ -2228,7 +4217,7 @@ export function engine(
         created.capabilities?.save
       ) {
         const wb = created.workbench
-        const savedWb = await saveWorkbench({
+        const saveWbRes = await saveWorkbenchInternal({
           projectId: created.id,
           snapshotSeq: created.seq,
           revision: created.revision,
@@ -2239,30 +4228,46 @@ export function engine(
             ...(wb.extensions ?? {}),
             community_source: lineageWire,
           },
-        }).catch(() => null)
-        const confirmed =
-          savedWb &&
-          'workbench' in savedWb &&
-          savedWb.workbench &&
-          typeof savedWb.workbench === 'object' &&
-          'extensions' in savedWb.workbench &&
-          savedWb.workbench.extensions &&
-          typeof savedWb.workbench.extensions === 'object'
-            ? parseCommunityLineage(
-                (savedWb.workbench.extensions as Record<string, unknown>).community_source,
-              )
-            : undefined
-        if (savedWb && 'workbench' in savedWb) {
+        })
+        if (!saveWbRes.ok) {
+          api.log?.(
+            `community.reuse lineage save deferred for ${created.id}: error=${saveWbRes.error} status=${saveWbRes.status ?? 'n/a'}`,
+          )
+          if (saveWbRes.status === 400) {
+            unpersistedLineageNonRetryable.add(created.id)
+          }
+        } else {
+          const savedWb = saveWbRes.data
           created = {
             ...created,
             workbench: savedWb.workbench,
           }
-        }
-        if (confirmed && confirmed.slug === authoritativeSlug && confirmed.revision === authoritativeRevision) {
-          persistedInCloud = true
+          const confirmed =
+            savedWb.workbench &&
+            typeof savedWb.workbench === 'object' &&
+            'extensions' in savedWb.workbench &&
+            savedWb.workbench.extensions &&
+            typeof savedWb.workbench.extensions === 'object'
+              ? parseCommunityLineage(
+                  (savedWb.workbench.extensions as Record<string, unknown>).community_source,
+                )
+              : undefined
+          if (
+            confirmed &&
+            confirmed.slug === authoritativeSlug &&
+            confirmed.revision === authoritativeRevision
+          ) {
+            persistedInCloud = true
+          } else {
+            unpersistedLineageNonRetryable.add(created.id)
+            api.log?.(
+              `community.reuse lineage unconfirmed for ${created.id}: server did not persist community_source`,
+            )
+          }
         }
       }
       if (persistedInCloud) {
+        unpersistedLineageNonRetryable.delete(created.id)
         if (created.id in communityLineage) {
           delete communityLineage[created.id]
           await saveLineageCache()
@@ -2282,9 +4287,420 @@ export function engine(
         sourceRevision: authoritativeRevision,
         lineagePersisted: persistedInCloud,
       }
+    }
+    async function queuePendingBomAndReturn(
+      baseDetail?: Detail | null,
+      isConflict = false,
+    ): Promise<Requests['community.reuse'][1]> {
+      const prevSync = sync
+      if (sessionChanged()) return { ok: false, error: 'sign_in_required' }
+      const id = baseDetail?.id ?? createdProjectId!
+      clearedPendingReuse.delete(id)
+      const row = projects.find((p) => p.id === id)
+      const revision = bomAttempted
+        ? (bomBaseRevision ?? baseDetail?.revision ?? row?.record_revision ?? 1)
+        : (reqCommittedRevision ?? baseDetail?.revision ?? row?.record_revision ?? 1)
+      const seq = null
+      expiredProvisionalProjects.delete(id)
+      provisionalProjects.set(id, Math.max(provisionalProjects.get(id) ?? 0, 6))
+      if (!row) {
+        const hasConfirmedReqs = reqCommittedRevision !== null && Boolean(baseDetail)
+        projects.unshift({
+          id,
+          title: safeTitle,
+          deleted_at: null,
+          archived_at: null,
+          updated_at: new Date(now()).toISOString(),
+          record_revision: revision,
+          shipping_country: hasConfirmedReqs ? (baseDetail?.fields.country || null) : null,
+          budget: hasConfirmedReqs ? (baseDetail?.fields.budget ?? null) : null,
+          quantity: hasConfirmedReqs ? (baseDetail?.fields.qty ?? 1) : 1,
+          solderless_hint: hasConfirmedReqs ? Boolean(baseDetail?.fields.solderless) : false,
+          latest_snapshot_seq: seq,
+          keywords: materials.slice(0, 1500),
+        })
+      } else if (!row.keywords) {
+        row.keywords = materials.slice(0, 1500)
+      }
+      const hasPendingReq = queue.some(
+        (entry) =>
+          entry.id === id &&
+          !entry.lineageOnly &&
+          !entry.cleanupRejectedOnly &&
+          entry.discardLineageOnDrop &&
+          entry.patch.materials === undefined,
+      )
+      const existingBom = queue.find((entry) => entry.id === id && entry.patch.materials !== undefined)
+      const addedEntries: Pending[] = []
+      if (reqCommittedRevision === null && !hasPendingReq) {
+        const reqEntry: Pending = {
+          id,
+          revision: baseDetail?.revision ?? row?.record_revision ?? 1,
+          previousTitle: baseDetail?.fields.title || safeTitle,
+          seq: null,
+          locale: v.locale,
+          requestKey: v.requestKey + '-req',
+          discardLineageOnDrop: true,
+          communityLineage: lineageWire,
+          ...(isConflict ? { conflict: true } : {}),
+          patch: {
+            purpose: draftFields.purpose,
+            country: draftFields.country,
+            qty: draftFields.qty,
+            budget: draftFields.budget,
+            solderless: draftFields.solderless,
+          },
+        }
+        const bomIdx = existingBom ? queue.indexOf(existingBom) : -1
+        if (bomIdx >= 0) queue.splice(bomIdx, 0, reqEntry)
+        else queue.push(reqEntry)
+        addedEntries.push(reqEntry)
+      }
+      const markedExistingBomConflict = Boolean(existingBom && isConflict && !existingBom.conflict)
+      if (!existingBom) {
+        const bomEntry: Pending = {
+          id,
+          revision,
+          previousTitle: baseDetail?.fields.title || safeTitle,
+          seq,
+          locale: v.locale,
+          requestKey: bomAttempted ? v.requestKey : v.requestKey + '-bom',
+          discardLineageOnDrop: true,
+          communityLineage: lineageWire,
+          ...(isConflict ? { conflict: true } : {}),
+          ...(bomAttempted
+            ? {
+                uncertainInitialBom: true,
+                expectedEstimateInputs: {
+                  country: draftFields.country || '',
+                  qty: draftFields.qty ?? 1,
+                  solderless: Boolean(draftFields.solderless),
+                  budget: draftFields.budget ? { ...draftFields.budget } : null,
+                },
+              }
+            : {}),
+          patch: { materials },
+        }
+        queue.push(bomEntry)
+        addedEntries.push(bomEntry)
+      } else if (markedExistingBomConflict) {
+        existingBom!.conflict = true
+      }
+      if (addedEntries.length || markedExistingBomConflict) {
+        try {
+          await storage.set(queueKey, queue)
+        } catch {
+          if (addedEntries.length) {
+            const addedSet = new Set(addedEntries)
+            queue = queue.filter((entry) => !addedSet.has(entry))
+          }
+          if (markedExistingBomConflict) {
+            delete existingBom!.conflict
+          }
+          sync =
+            prevSync.kind === 'conflict' &&
+            prevSync.id === id &&
+            !queue.some((entry) => entry.id === id && !entry.lineageOnly && !entry.cleanupRejectedOnly)
+              ? { kind: 'idle' }
+              : prevSync
+          const hasExistingPendingBom = queue.some(
+            (entry) =>
+              entry.id === id &&
+              !entry.lineageOnly &&
+              !entry.cleanupRejectedOnly &&
+              entry.patch.materials !== undefined,
+          )
+          if (hasExistingPendingBom || id in rejectedReuseDrafts) {
+            communityLineage[id] = lineageWire
+            await saveLineageCache()
+          } else {
+            delete communityLineage[id]
+            provisionalProjects.delete(id)
+          }
+          await Promise.resolve()
+            .then(() => cache())
+            .catch(() => {})
+          return { ok: false, error: 'unavailable' }
+        }
+      }
+      communityLineage[id] = lineageWire
+      if (isConflict) {
+        sync = { kind: 'conflict', id }
+      }
+      await saveLineageCache()
+      await Promise.resolve()
+        .then(() => cache())
+        .catch(() => {})
+      await reconcile().catch(() => {})
+      if (sync.kind !== 'conflict' && sync.kind !== 'revoked' && sync.kind !== 'error') {
+        sync = {
+          kind: 'offline',
+          pendingCount: queue.filter(
+            (entry) =>
+              !entry.lineageOnly &&
+              !entry.cleanupRejectedOnly &&
+              projects.some((p) => p.id === entry.id),
+          ).length,
+        }
+      }
+      notify()
+      const sourceLineage: CommunitySourceLineage = {
+        ...lineageWire,
+        persistence: 'local_unpersisted',
+      }
+      const pendingDetail: Detail = {
+        id,
+        revision,
+        seq,
+        pendingReuseBomCount: queue.filter(
+          (entry) =>
+            entry.id === id &&
+            !entry.lineageOnly &&
+            !entry.cleanupRejectedOnly &&
+            typeof entry.patch.materials === 'string' &&
+            entry.patch.materials.length > 0,
+        ).length,
+        ...(baseDetail?.capabilities ? { capabilities: baseDetail.capabilities } : {}),
+        ...(baseDetail?.fields.materials === materials && baseDetail?.check
+          ? { check: baseDetail.check }
+          : {}),
+        ...(baseDetail?.fields.materials === materials && baseDetail?.workbench
+          ? { workbench: baseDetail.workbench }
+          : {}),
+        ...(baseDetail?.fields.materials === materials && baseDetail?.enclosure
+          ? { enclosure: baseDetail.enclosure }
+          : {}),
+        impact: baseDetail?.fields.materials === materials ? (baseDetail?.impact ?? []) : [],
+        history: baseDetail?.fields.materials === materials ? (baseDetail?.history ?? []) : [],
+        fields: {
+          ...draftFields,
+          ...(baseDetail?.fields.title ? { title: baseDetail.fields.title } : {}),
+        },
+        sourceLineage,
+      }
+      return {
+        ok: true,
+        detail: pendingDetail,
+        sourceSlug: authoritativeSlug,
+        sourceRevision: authoritativeRevision,
+        lineagePersisted: false,
+        bomPendingSync: true,
+      }
+    }
+    try {
+      const created = await create(
+        {
+          fields: draftFields,
+          locale: v.locale,
+          requestKey: v.requestKey,
+        },
+        {
+          communityLineage: lineageWire,
+          onCreated: (id) => {
+            createdProjectId = id
+          },
+          onReqCommitted: (revision) => {
+            reqCommittedRevision = revision
+          },
+          onBomAttempt: (baseRevision) => {
+            bomAttempted = true
+            bomBaseRevision = baseRevision
+          },
+          onBomCommitted: () => {
+            bomCommitted = true
+          },
+        },
+      )
+      if (sessionChanged()) return { ok: false, error: 'sign_in_required' }
+      const pendingForProject = queue.some(
+        (entry) => entry.id === created.id && !entry.lineageOnly && !entry.cleanupRejectedOnly,
+      )
+      if (hasDefinitiveFailure(created.id)) {
+        await migrateDeferredReuseRejection(created.id)
+        sync = { kind: 'error' }
+        notify()
+        const fetched = await detail(created.id, v.locale).catch(
+          (): Detail => ({
+            ...buildLocalFallbackDetail(created.id),
+            fields: { ...blank, title: safeTitle },
+            ...(created.id in rejectedReuseDrafts
+              ? { rejectedReuseDraft: { ...rejectedReuseDrafts[created.id] } }
+              : {}),
+            sourceLineage:
+              created.id in communityLineage
+                ? { ...communityLineage[created.id], persistence: 'local_unpersisted' }
+                : { ...lineageWire, persistence: 'local_unpersisted' },
+          }),
+        )
+        if (sessionChanged()) return { ok: false, error: 'sign_in_required' }
+        return {
+          ok: true,
+          detail: fetched,
+          sourceSlug: authoritativeSlug,
+          sourceRevision: authoritativeRevision,
+          lineagePersisted: false,
+        }
+      }
+      const detailHasCommittedBom = created.seq !== null && created.fields.materials === materials
+      const bomPersisted = !pendingForProject && (bomCommitted || detailHasCommittedBom)
+      if (!bomPersisted) {
+        const hasConflict =
+          (sync.kind === 'conflict' && sync.id === created.id) ||
+          queue.some((entry) => entry.id === created.id && entry.conflict)
+        return await queuePendingBomAndReturn(created, hasConflict)
+      }
+      if (bomCommitted && created.seq === null) {
+        return await persistCommunityLineageAndReturn({
+          ...buildLocalFallbackDetail(created.id),
+          ...(created.capabilities ? { capabilities: created.capabilities } : {}),
+          ...(created.workbench ? { workbench: created.workbench } : {}),
+        })
+      }
+      return await persistCommunityLineageAndReturn(created)
     } catch (error) {
+      if (sessionChanged()) return { ok: false, error: 'sign_in_required' }
+      if (createdProjectId && bomCommitted) {
+        const fetched = await detail(createdProjectId, v.locale).catch(() => null)
+        if (sessionChanged()) return { ok: false, error: 'sign_in_required' }
+        const usableFetched =
+          fetched && fetched.seq !== null
+            ? fetched
+            : {
+                ...buildLocalFallbackDetail(createdProjectId),
+                ...(fetched?.capabilities ? { capabilities: fetched.capabilities } : {}),
+                ...(fetched?.workbench ? { workbench: fetched.workbench } : {}),
+              }
+        return await persistCommunityLineageAndReturn(usableFetched)
+      }
       if (error instanceof Failure && error.message === 'missing_project_write_scope') {
+        if (createdProjectId && !bomCommitted) {
+          const fetched = await detail(createdProjectId, v.locale).catch(() => null)
+          if (sessionChanged()) return { ok: false, error: 'sign_in_required' }
+          if (
+            fetched ||
+            queue.some(
+              (entry) =>
+                entry.id === createdProjectId && !entry.lineageOnly && !entry.cleanupRejectedOnly,
+            )
+          ) {
+            return await queuePendingBomAndReturn(fetched)
+          }
+        }
         return { ok: false, error: 'missing_project_write_scope' }
+      }
+      if (createdProjectId && !bomCommitted && createdProjectId in rejectedReuseDrafts) {
+        const fetched = await detail(createdProjectId, v.locale).catch(
+          (): Detail => {
+            const draft = rejectedReuseDrafts[createdProjectId!]
+            const reqRejected = Object.keys(draft).some((k) => k !== 'materials')
+            return {
+              ...buildLocalFallbackDetail(createdProjectId!),
+              fields: reqRejected ? { ...blank, title: safeTitle } : { ...draftFields, materials: '' },
+              rejectedReuseDraft: { ...draft },
+              sourceLineage:
+                createdProjectId! in communityLineage
+                  ? { ...communityLineage[createdProjectId!], persistence: 'local_unpersisted' }
+                  : { ...lineageWire, persistence: 'local_unpersisted' },
+            }
+          },
+        )
+        if (sessionChanged()) return { ok: false, error: 'sign_in_required' }
+        return {
+          ok: true,
+          detail: fetched,
+          sourceSlug: authoritativeSlug,
+          sourceRevision: authoritativeRevision,
+          lineagePersisted: false,
+        }
+      }
+      if (createdProjectId && hasDefinitiveFailure(createdProjectId)) {
+        await migrateDeferredReuseRejection(createdProjectId)
+        sync = { kind: 'error' }
+        notify()
+        const fetched = await detail(createdProjectId, v.locale).catch(
+          (): Detail => ({
+            ...buildLocalFallbackDetail(createdProjectId!),
+            fields: { ...blank, title: safeTitle },
+            ...(createdProjectId! in rejectedReuseDrafts
+              ? { rejectedReuseDraft: { ...rejectedReuseDrafts[createdProjectId!] } }
+              : {}),
+            sourceLineage:
+              createdProjectId! in communityLineage
+                ? { ...communityLineage[createdProjectId!], persistence: 'local_unpersisted' }
+                : { ...lineageWire, persistence: 'local_unpersisted' },
+          }),
+        )
+        if (sessionChanged()) return { ok: false, error: 'sign_in_required' }
+        return {
+          ok: true,
+          detail: fetched,
+          sourceSlug: authoritativeSlug,
+          sourceRevision: authoritativeRevision,
+          lineagePersisted: false,
+        }
+      }
+      if (
+        createdProjectId &&
+        (!(
+          error instanceof Failure &&
+          !readPhaseErrors.has(error) &&
+          error.status >= 400 &&
+          error.status < 500 &&
+          error.status !== 408 &&
+          error.status !== 409 &&
+          error.status !== 429
+        ) ||
+          queue.some(
+            (entry) =>
+              entry.id === createdProjectId && !entry.lineageOnly && !entry.cleanupRejectedOnly,
+          ))
+      ) {
+        const fetched = await detail(createdProjectId, v.locale).catch(() => null)
+        const pendingForFetched = queue.some(
+          (entry) =>
+            entry.id === createdProjectId && !entry.lineageOnly && !entry.cleanupRejectedOnly,
+        )
+        const expectedBaselineRevision = bomBaseRevision ?? reqCommittedRevision ?? 1
+        if (
+          !(error instanceof Failure && error.status === 409) &&
+          bomAttempted &&
+          !pendingForFetched &&
+          fetched &&
+          fetched.seq === 1 &&
+          fetched.revision === expectedBaselineRevision &&
+          fetched.fields.materials === materials
+        ) {
+          const remote = await latestProject(createdProjectId).catch(() => null)
+          const snapInput = remote?.latest_snapshot?.input as Record<string, unknown> | undefined
+          const remoteMaterials =
+            remote?.latest_snapshot?.input?.pasted_bom ??
+            (remote?.latest_snapshot?.input?.items?.length
+              ? bomCsv(remote.latest_snapshot.input.items)
+              : undefined)
+          const snapCountry = typeof snapInput?.shipping_country === 'string' ? snapInput.shipping_country : ''
+          const snapQty = typeof snapInput?.quantity_multiplier === 'number' ? snapInput.quantity_multiplier : 1
+          const snapMatches = Boolean(
+            remote &&
+              remote.latest_bom_snapshot?.snapshot_seq === 1 &&
+              remote.project.record_revision === expectedBaselineRevision &&
+              remoteMaterials === materials &&
+              (typeof snapInput?.request_key !== 'string' || snapInput.request_key === v.requestKey) &&
+              snapCountry === (draftFields.country || '') &&
+              snapQty === (draftFields.qty ?? 1) &&
+              Boolean(snapInput?.solderless_only) === Boolean(draftFields.solderless) &&
+              (snapInput?.budget_amount ?? null) === (draftFields.budget?.amount ?? null) &&
+              (snapInput?.budget_currency ?? null) === (draftFields.budget?.currency ?? null) &&
+              Boolean(snapInput?.require_complete_device) === false,
+          )
+          if (snapMatches) {
+            return await persistCommunityLineageAndReturn(fetched)
+          }
+          return await queuePendingBomAndReturn(fetched)
+        }
+        if (error instanceof Failure && error.status === 409) {
+          return await queuePendingBomAndReturn(fetched, true)
+        }
+        return await queuePendingBomAndReturn(fetched)
       }
       return { ok: false, error: 'unavailable' }
     }
@@ -2516,6 +4932,7 @@ export function engine(
     quick,
     create,
     resolve,
+    discardRejectedDraft,
     archive,
     link,
     open,

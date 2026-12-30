@@ -102,7 +102,7 @@ export function input(fields: Fields, locale: Locale) {
     locale,
     quantity_multiplier: fields.qty ?? 1,
     solderless_only: fields.solderless,
-    require_complete_device: fields.solderless,
+    require_complete_device: false,
     ...(fields.budget
       ? { budget_currency: fields.budget.currency, budget_amount: fields.budget.amount }
       : {}),
@@ -344,7 +344,7 @@ export function taskBrief(d: Detail, task: Task, terminal = false, confirmOnly =
   const goal = [objective, task.customNote?.trim(), f.purpose].filter(Boolean).join(' · ')
   const end = confirmOnly
     ? tr(
-        '仅分析并输出候选物料清单变更供用户审查；未经用户明确确认，严禁修改 hardware/bom.csv 或调用 localize_hardware_bom 自动回写云端。',
+        '仅分析并输出待确认清单改动供用户审查；未经用户明确确认，严禁修改 hardware/bom.csv 或调用 localize_hardware_bom 自动回写云端。',
         'Analyze and output candidate BOM changes for user review only; do NOT modify hardware/bom.csv or call localize_hardware_bom to auto-write back without explicit user confirmation.',
       )
     : tr(
@@ -500,7 +500,7 @@ export function botBridgeBrief(
   const zh = locale === 'zh'
   const head = `[ThingWeave Orca Bot Bridge] project=${envelope.projectId} rev=${envelope.recordRevision} run=${envelope.taskRunId} session=${envelope.targetSessionId}`
   const body = zh
-    ? `完整任务信封已写入 ${inboxPath}。请按逐项 SOP 处理并将进度与候选变更写入 .thingweave/bot-runs/${envelope.taskRunId}.json；未经用户确认严禁自动修改 hardware/bom.csv 或调用 auto 落库。`
+    ? `完整任务信封已写入 ${inboxPath}。请按逐项 SOP 处理并将进度与待确认清单改动写入 .thingweave/bot-runs/${envelope.taskRunId}.json；未经用户确认严禁自动修改 hardware/bom.csv 或调用 auto 落库。`
     : `Full task envelope written to ${inboxPath}. Process per-item SOP and write progress/proposals to .thingweave/bot-runs/${envelope.taskRunId}.json; do NOT auto-edit hardware/bom.csv or auto-save until user confirms.`
   const combined = `${head} · ${body}`
   if (!terminal) return combined
