@@ -36,7 +36,10 @@ import {
   external,
   subscribe,
   edit,
+  effectiveFieldValue,
   merge,
+  reconcileCommittedQueuedBom,
+  reconcilePendingReuse,
   debounce,
   infer,
   createAdaptivePoller,
@@ -1167,7 +1170,12 @@ function syncBadge(d?: Editor) {
   if (sync.kind === 'error') return button(t('sync.error'), () => refreshNow(), 'warn badge')
   if (sync.kind === 'syncing' || d?.saving) return label(t('sync.saving'), 'badge')
   if (!d) return ''
-  return d.dirtyFields.size
+  const hasPendingOrRejected =
+    d.dirtyFields.size > 0 ||
+    d.uncorrectedRejectedKeys.size > 0 ||
+    d.pendingReuseSync ||
+    Boolean(d.base.pendingReuseDraft)
+  return hasPendingOrRejected
     ? label(t('pending'), 'muted saved')
     : label(t('detail.saved'), 'muted saved done')
 }
@@ -1631,11 +1639,16 @@ function textField(f: Fields, k: 'title' | 'purpose' | 'materials', d?: Editor) 
       if (d) {
         clearTimeout(d.timer)
         if (k === 'materials') {
-          if (d.fields.materials !== d.base.fields.materials) d.dirtyFields.add(k)
-          else if (!d.saving) d.dirtyFields.delete(k)
+          if (d.fields.materials !== effectiveFieldValue(d.base, 'materials')) {
+            d.dirtyFields.add(k)
+            d.discardedRejectedKeys.delete(k)
+          } else if (!d.saving) d.dirtyFields.delete(k)
           syncBomControls(d)
         } else {
           d.dirtyFields.add(k)
+          d.discardedRejectedKeys.delete(k)
+          d.uncorrectedRejectedKeys.delete(k)
+          syncBomControls(d)
         }
       }
       return
@@ -1646,12 +1659,15 @@ function textField(f: Fields, k: 'title' | 'purpose' | 'materials', d?: Editor) 
     }
     if (d) {
       mark(d, k)
-      if (k === 'materials') syncBomControls(d)
     } else if (!creating) invalidate()
   }
-  if (d && k === 'materials') {
+  if (d) {
     input.addEventListener('compositionend', () => {
       f[k] = input.value
+      if (k === 'purpose') {
+        infer(f, d.manualOverrides ?? manual)
+        root.querySelector('fieldset')?.replaceWith(conditions(f, d))
+      }
       mark(d, k)
       syncBomControls(d)
     })
@@ -1920,27 +1936,48 @@ async function reuseCommunitySolution(item: CommunityPublicSolution) {
       }
       return
     }
-    await pull(true)
-    show(res.detail)
-    saveReceipts.set(res.detail.id, {
-      revision: res.detail.revision,
-      snapshotSeq: res.detail.seq,
-      workbenchRevision:
-        res.detail.workbench &&
-        typeof res.detail.workbench === 'object' &&
-        'workbench_revision' in res.detail.workbench &&
-        typeof (res.detail.workbench as { workbench_revision?: unknown }).workbench_revision === 'number'
-          ? (res.detail.workbench as { workbench_revision: number }).workbench_revision
-          : undefined,
-      savedAt: Date.now(),
-    })
-    const lineageUnpersisted =
-      res.lineagePersisted === false || res.detail.sourceLineage?.persistence === 'local_unpersisted'
+    show(res.detail, Boolean(res.bomPendingSync))
+    await pull(!res.bomPendingSync).catch(() => {})
+    const refreshedEditor = editors.get(res.detail.id)
+    const latestDetail = refreshedEditor?.base ?? res.detail
+    const refreshedRow = state.projects.find((p) => p.id === latestDetail.id)
+    const stillPendingBom = Boolean(
+      res.bomPendingSync && (refreshedEditor?.pendingReuseSync || refreshedRow?.pending),
+    )
+    if (!stillPendingBom && !latestDetail.rejectedReuseDraft) {
+      saveReceipts.set(latestDetail.id, {
+        revision: latestDetail.revision,
+        snapshotSeq: latestDetail.seq,
+        workbenchRevision:
+          latestDetail.workbench &&
+          typeof latestDetail.workbench === 'object' &&
+          'workbench_revision' in latestDetail.workbench &&
+          typeof (latestDetail.workbench as { workbench_revision?: unknown }).workbench_revision === 'number'
+            ? (latestDetail.workbench as { workbench_revision: number }).workbench_revision
+            : undefined,
+        savedAt: Date.now(),
+      })
+    }
+    const lineageUnpersisted = latestDetail.sourceLineage
+      ? latestDetail.sourceLineage.persistence === 'local_unpersisted'
+      : res.lineagePersisted === false
+    const isReuseConflict = state.sync.kind === 'conflict' && state.sync.id === latestDetail.id
     notice(
-      t(lineageUnpersisted ? 'community.reuseSuccessUnpersisted' : 'community.reuseSuccess', {
-        slug: res.sourceSlug,
-        rev: res.sourceRevision,
-      }),
+      t(
+        isReuseConflict
+          ? 'sync.conflict'
+          : latestDetail.rejectedReuseDraft
+            ? 'sync.error'
+            : stillPendingBom
+              ? 'community.reusePendingSync'
+              : lineageUnpersisted
+                ? 'community.reuseSuccessUnpersisted'
+                : 'community.reuseSuccess',
+        {
+          slug: res.sourceSlug,
+          rev: res.sourceRevision,
+        },
+      ),
     )
   } finally {
     communityReusingSlug = ''
@@ -2623,27 +2660,89 @@ function syncBomControls(d: Editor) {
   const hint = root.querySelector<HTMLElement>('.unchecked')
   if (hint) hint.hidden = !d.dirtyFields.has('materials')
   const saveBtn = root.querySelector<HTMLButtonElement>('.bomSaveBtn')
-  if (saveBtn) saveBtn.disabled = !d.fields.materials.trim() || !writable() || d.saving
+  if (saveBtn) {
+    saveBtn.disabled =
+      !d.fields.materials.trim() ||
+      !writable() ||
+      d.saving ||
+      d.uncorrectedRejectedKeys.size > 0 ||
+      (d.pendingReuseSync && !d.dirtyFields.has('materials'))
+  }
+  root.querySelectorAll<HTMLButtonElement>('.recalcBtn').forEach((btn) => {
+    btn.disabled =
+      d.uncorrectedRejectedKeys.size > 0 ||
+      d.saving ||
+      (d.pendingReuseSync && !d.dirtyFields.has('materials'))
+  })
+  const hasPendingOrRejected = d.dirtyFields.size > 0 || d.uncorrectedRejectedKeys.size > 0
+  const hasAnyPendingDraft = d.pendingReuseSync || Boolean(d.base.pendingReuseDraft)
+  const receiptEl = root.querySelector<HTMLElement>('.classicSaveReceipt')
+  if (receiptEl) {
+    const hideReceipt = hasPendingOrRejected || hasAnyPendingDraft || d.saving
+    receiptEl.hidden = hideReceipt
+    receiptEl.style.display = hideReceipt ? 'none' : ''
+  }
   const sendBtn = root.querySelector<HTMLButtonElement>('.localTools .sendBtn')
-  if (sendBtn) sendBtn.disabled = d.saving || d.dirtyFields.size > 0
+  if (sendBtn) sendBtn.disabled = d.saving || hasPendingOrRejected || hasAnyPendingDraft
   const syncBtn = root.querySelector<HTMLButtonElement>('.localTools .syncBtn')
-  if (syncBtn) syncBtn.disabled = !d.fields.materials.trim() || d.dirtyFields.size > 0 || d.saving
+  if (syncBtn) {
+    syncBtn.disabled = !d.fields.materials.trim() || hasPendingOrRejected || d.saving || hasAnyPendingDraft
+  }
   const saved = root.querySelector<HTMLElement>('.detailTop .saved')
   if (saved && state.sync.kind === 'idle' && writable() && !d.conflict && !d.saving) {
-    saved.textContent = t(d.dirtyFields.size ? 'pending' : 'detail.saved')
-    saved.classList.toggle('done', !d.dirtyFields.size)
+    const isSaved = !hasPendingOrRejected && !hasAnyPendingDraft
+    saved.textContent = t(isSaved ? 'detail.saved' : 'pending')
+    saved.classList.toggle('done', isSaved)
   }
+}
+function persistDiscardRejectedMaterials(d: Editor, restoreIntoEditor: boolean) {
+  const prevRejectedMaterials = d.base.rejectedReuseDraft?.materials
+  if (prevRejectedMaterials === undefined) return
+  const prevUnpersistedLineage =
+    d.base.sourceLineage?.persistence === 'local_unpersisted' ? d.base.sourceLineage : undefined
+  d.discardedRejectedKeys.add('materials')
+  if (d.base.rejectedReuseDraft) delete d.base.rejectedReuseDraft.materials
+  if (!Object.keys(d.base.rejectedReuseDraft ?? {}).length) delete d.base.rejectedReuseDraft
+  if (prevUnpersistedLineage) delete d.base.sourceLineage
+  void rpc('project.discardRejectedDraft', { id: d.base.id, fields: ['materials'] }).then(
+    (snap) => {
+      apply(snap)
+    },
+    () => {
+      d.discardedRejectedKeys.delete('materials')
+      d.base.rejectedReuseDraft = {
+        ...(d.base.rejectedReuseDraft ?? {}),
+        materials: prevRejectedMaterials,
+      }
+      if (prevUnpersistedLineage && !d.base.sourceLineage) {
+        d.base.sourceLineage = prevUnpersistedLineage
+      }
+      if (
+        restoreIntoEditor &&
+        editors.get(d.base.id) === d &&
+        !d.dirtyFields.has('materials')
+      ) {
+        d.fields.materials = prevRejectedMaterials
+        d.dirtyFields.add('materials')
+        d.editing = true
+      }
+      notice(t('sync.error'))
+      draw()
+    },
+  )
 }
 function collapseCleanBomEdit(d?: Editor) {
   if (!d || !d.editing || d.saving) return
-  if (d.fields.materials === d.base.fields.materials) {
+  if (d.fields.materials === effectiveFieldValue(d.base, 'materials')) {
     d.dirtyFields.delete('materials')
+    persistDiscardRejectedMaterials(d, true)
     d.editing = false
   }
 }
 function exitBomEdit(d: Editor, restoreFocus = false) {
-  d.fields.materials = d.base.fields.materials
+  d.fields.materials = effectiveFieldValue(d.base, 'materials')
   d.dirtyFields.delete('materials')
+  persistDiscardRejectedMaterials(d, true)
   d.editing = false
   problem = false
   draw()
@@ -2653,7 +2752,7 @@ function exitBomEdit(d: Editor, restoreFocus = false) {
 }
 function requestCancelBomEdit(d: Editor, restoreFocus = false) {
   if (!d.editing || d.saving) return
-  if (d.fields.materials === d.base.fields.materials) {
+  if (d.fields.materials === effectiveFieldValue(d.base, 'materials')) {
     exitBomEdit(d, restoreFocus)
     return
   }
@@ -2681,15 +2780,54 @@ function requestCancelBomEdit(d: Editor, restoreFocus = false) {
 }
 function mark(d: Editor, k: keyof Fields) {
   if (k === 'materials') {
-    if (d.fields.materials !== d.base.fields.materials) d.dirtyFields.add(k)
-    else if (!d.saving) d.dirtyFields.delete(k)
+    if (d.fields.materials !== effectiveFieldValue(d.base, 'materials')) {
+      d.dirtyFields.add(k)
+      d.discardedRejectedKeys.delete(k)
+    } else if (!d.saving) {
+      d.dirtyFields.delete(k)
+      if (d.base.rejectedReuseDraft?.materials !== undefined) {
+        d.discardedRejectedKeys.add(k)
+      }
+    }
+    syncBomControls(d)
     return
   }
+  const rejected = d.base.rejectedReuseDraft
+  const rejectedReqKeys = rejected
+    ? (Object.keys(rejected) as (keyof Fields)[]).filter(
+        (f) => f !== 'materials' && rejected[f] !== undefined,
+      )
+    : []
+  const hasChangedRejectedReq = rejectedReqKeys.some(
+    (f) => JSON.stringify(d.fields[f]) !== JSON.stringify(rejected![f]),
+  )
   for (const field of Object.keys(d.fields) as (keyof Fields)[]) {
     if (field === 'materials') continue
-    if (JSON.stringify(d.fields[field]) !== JSON.stringify(d.base.fields[field])) d.dirtyFields.add(field)
-    else if (!d.saving) d.dirtyFields.delete(field)
+    const baseVal = effectiveFieldValue(d.base, field)
+    const rejectedVal = rejected?.[field]
+    if (
+      !hasChangedRejectedReq &&
+      rejectedVal !== undefined &&
+      JSON.stringify(d.fields[field]) === JSON.stringify(rejectedVal) &&
+      JSON.stringify(d.fields[field]) !== JSON.stringify(baseVal)
+    ) {
+      if (!d.saving) d.dirtyFields.delete(field)
+      d.discardedRejectedKeys.delete(field)
+      d.uncorrectedRejectedKeys.add(field)
+      continue
+    }
+    d.uncorrectedRejectedKeys.delete(field)
+    if (JSON.stringify(d.fields[field]) !== JSON.stringify(baseVal)) {
+      d.dirtyFields.add(field)
+      d.discardedRejectedKeys.delete(field)
+    } else {
+      if (!d.saving) d.dirtyFields.delete(field)
+      if (rejectedVal !== undefined) {
+        d.discardedRejectedKeys.add(field)
+      }
+    }
   }
+  syncBomControls(d)
   debounce(d, () => run(() => save(d)))
 }
 function mutation(d: Editor, patch: Partial<Fields>): Mutation {
@@ -2710,16 +2848,29 @@ async function save(d: Editor, recalculate = false, captured?: Mutation) {
     return
   }
   if (!writable() || editors.get(d.base.id) !== d || d.conflict || state.sync.kind === 'conflict') return
-  if (recalculate && !d.fields.materials.trim()) return
+  if (
+    recalculate &&
+    (!d.fields.materials.trim() ||
+      d.uncorrectedRejectedKeys.size > 0 ||
+      (d.pendingReuseSync && !d.dirtyFields.has('materials')))
+  ) {
+    if (d.uncorrectedRejectedKeys.size > 0) notice(t('sync.error'))
+    return
+  }
   if (d.dirtyFields.has('title') && d.fields.title.trim().length < 2) {
     problem = true
     draw()
     return
   }
   const patch = Object.fromEntries(
-    [...d.dirtyFields].filter((k) => k !== 'materials').map((k) => [k, d.fields[k]]),
+    [...d.dirtyFields]
+      .filter((k) => k !== 'materials' && !d.uncorrectedRejectedKeys.has(k))
+      .map((k) => [k, d.fields[k]]),
   )
-  if (!Object.keys(patch).length && !recalculate) return
+  const discardedReqs = [...d.discardedRejectedKeys].filter(
+    (k) => k !== 'materials' && d.base.rejectedReuseDraft?.[k] !== undefined,
+  )
+  if (!Object.keys(patch).length && !recalculate && !discardedReqs.length) return
   const session = state.auth.session
   let synced = false
   d.saving = true
@@ -2731,35 +2882,212 @@ async function save(d: Editor, recalculate = false, captured?: Mutation) {
     const response = await rpc(bom ? 'project.estimateBom' : 'project.patch', payload)
     if (session !== state.auth.session) return false
     apply(response, false)
-    if (response.sync.kind !== 'idle') return false
+    if (response.sync.kind !== 'idle') {
+      const row = response.projects.find((p) => p.id === d.base.id)
+      if (
+        response.sync.kind === 'error' &&
+        (!row?.pending || d.pendingReuseSync || Boolean(d.base.pendingReuseDraft))
+      ) {
+        const cloud = await rpc('project.get', { id: d.base.id, locale }).catch(() => null)
+        if (cloud && session === state.auth.session && editors.get(d.base.id) === d) {
+          d.incompleteDetail = false
+          const committedFields = Object.keys(payload.patch).every((k) => {
+            const key = k as keyof Fields
+            return JSON.stringify(cloud.fields[key]) === JSON.stringify(payload.patch[key])
+          })
+          const committedSeq = !bom || (cloud.seq !== null && cloud.seq > (payload.seq ?? 0))
+          if (!row?.pending && committedFields && committedSeq) {
+            let effectivePayload = reconcilePendingReuse(d, cloud, false, payload) ?? payload
+            if (!bom) effectivePayload = reconcileCommittedQueuedBom(d, cloud, false, effectivePayload)
+            if (cloud.rejectedReuseDraft && !cloud.pendingReuseDraft) d.pendingReuseSync = false
+            const queuedBomCommitted = !bom && effectivePayload.seq !== payload.seq
+            const ackedKeys = (Object.keys(payload.patch) as (keyof Fields)[]).filter(
+              (k) => JSON.stringify(payload.patch[k]) === JSON.stringify(d.fields[k]),
+            )
+            for (const k of ackedKeys) d.dirtyFields.delete(k)
+            merge(d, cloud, effectivePayload)
+            if (d.conflict) {
+              for (const k of ackedKeys) d.dirtyFields.add(k)
+              return false
+            }
+            saveReceipts.set(d.base.id, {
+              revision: cloud.revision,
+              snapshotSeq: cloud.seq,
+              savedAt: Date.now(),
+            })
+            if ((bom || queuedBomCommitted) && !d.dirtyFields.has('materials')) d.editing = false
+            return true
+          }
+          if (cloud.rejectedReuseDraft || d.pendingReuseSync || Boolean(d.base.pendingReuseDraft)) {
+            if (!cloud.pendingReuseDraft) d.pendingReuseSync = false
+            merge(d, cloud)
+          }
+        }
+      }
+      return false
+    }
     const cloud = await rpc('project.get', { id: d.base.id, locale })
-    for (const k of Object.keys(payload.patch) as (keyof Fields)[])
-      if (JSON.stringify(payload.patch[k]) === JSON.stringify(d.fields[k])) d.dirtyFields.delete(k)
-    merge(d, cloud, payload)
-    if (d.conflict) return false
+    const row = response.projects.find((p) => p.id === d.base.id)
+    let effectivePayload = reconcilePendingReuse(d, cloud, Boolean(row?.pending), payload) ?? payload
+    if (!bom) effectivePayload = reconcileCommittedQueuedBom(d, cloud, Boolean(row?.pending), effectivePayload)
+    const queuedBomCommitted = !bom && effectivePayload.seq !== payload.seq
+    const ackedKeys = (Object.keys(payload.patch) as (keyof Fields)[]).filter(
+      (k) => JSON.stringify(payload.patch[k]) === JSON.stringify(d.fields[k]),
+    )
+    for (const k of ackedKeys) d.dirtyFields.delete(k)
+    merge(d, cloud, effectivePayload)
+    if (d.conflict) {
+      for (const k of ackedKeys) d.dirtyFields.add(k)
+      return false
+    }
     saveReceipts.set(d.base.id, {
       revision: cloud.revision,
       snapshotSeq: cloud.seq,
       savedAt: Date.now(),
     })
-    if (bom && !d.dirtyFields.has('materials')) d.editing = false
+    if ((bom || queuedBomCommitted) && !d.dirtyFields.has('materials')) d.editing = false
     return true
   }
+  const hadQueuedBom =
+    !d.discardedRejectedKeys.has('materials') &&
+    (d.base.rejectedReuseDraft?.materials !== undefined || d.base.pendingReuseDraft?.materials !== undefined)
+  const hadDirtyMaterials = d.dirtyFields.has('materials')
   try {
+    let skipRedundantBomRecalc = false
+    let reqPatchCommitted = true
     if (Object.keys(patch).length) {
-      if (!(await applyPatch(false))) return
-      if (captured) captured.revision = d.base.revision
+      const prevSeq = d.base.seq
+      const wasPendingReuseSync = d.pendingReuseSync
+      reqPatchCommitted = await applyPatch(false)
+      if (session !== state.auth.session || editors.get(d.base.id) !== d || d.conflict) return
+      if (!reqPatchCommitted && state.sync.kind !== 'offline' && !discardedReqs.length) return
+      skipRedundantBomRecalc =
+        hadQueuedBom && hadDirtyMaterials && !d.dirtyFields.has('materials') && d.base.seq !== prevSeq
+      if (captured && reqPatchCommitted) {
+        if (
+          ((wasPendingReuseSync && !d.pendingReuseSync) || hadQueuedBom) &&
+          captured.seq === prevSeq &&
+          d.base.seq !== prevSeq
+        ) {
+          captured.seq = d.base.seq
+          captured.revision = d.base.revision
+        } else if (captured.seq === d.base.seq) {
+          captured.revision = d.base.revision
+        }
+      }
     }
-    if (recalculate && !(await applyPatch(true))) return
+    const activeDiscardedReqs = discardedReqs.filter((k) => d.base.rejectedReuseDraft?.[k] !== undefined)
+    if (activeDiscardedReqs.length) {
+      const prevRejectedReqs = Object.fromEntries(
+        activeDiscardedReqs.flatMap((k) => {
+          const prev = d.base.rejectedReuseDraft?.[k]
+          return prev === undefined ? [] : [[k, prev]]
+        }),
+      ) as Partial<Fields>
+      if (d.base.rejectedReuseDraft) {
+        for (const k of activeDiscardedReqs) delete d.base.rejectedReuseDraft[k]
+        if (!Object.keys(d.base.rejectedReuseDraft).length) delete d.base.rejectedReuseDraft
+      }
+      try {
+        apply(
+          await rpc('project.discardRejectedDraft', { id: d.base.id, fields: activeDiscardedReqs }),
+          false,
+        )
+        if (session !== state.auth.session || editors.get(d.base.id) !== d) return
+      } catch (err) {
+        let restored = false
+        for (const k of activeDiscardedReqs) {
+          if (d.discardedRejectedKeys.has(k) && !d.dirtyFields.has(k) && prevRejectedReqs[k] !== undefined) {
+            d.discardedRejectedKeys.delete(k)
+            d.base.rejectedReuseDraft = {
+              ...(d.base.rejectedReuseDraft ?? {}),
+              [k]: prevRejectedReqs[k],
+            }
+            Object.assign(d.fields, { [k]: prevRejectedReqs[k] })
+            d.uncorrectedRejectedKeys.add(k)
+            restored = true
+          }
+        }
+        if (restored) notice(t('sync.error'))
+        throw err
+      }
+    }
+    if (!reqPatchCommitted && state.sync.kind !== 'offline' && (!activeDiscardedReqs.length || !hadQueuedBom))
+      return
+    if (
+      state.sync.kind !== 'offline' &&
+      (activeDiscardedReqs.length || (reqPatchCommitted && discardedReqs.length)) &&
+      hadQueuedBom &&
+      !skipRedundantBomRecalc
+    ) {
+      const flushed = await rpc('sync.flushQueue', undefined)
+      if (session !== state.auth.session) return
+      apply(flushed, false)
+      const row = flushed.projects.find((p) => p.id === d.base.id)
+      const cloud = await rpc('project.get', { id: d.base.id, locale }).catch(() => null)
+      if (cloud && session === state.auth.session && editors.get(d.base.id) === d) {
+        const prevSeq = d.base.seq
+        const baseMut = mutation(d, {})
+        const effMut = reconcileCommittedQueuedBom(d, cloud, Boolean(row?.pending), baseMut)
+        const patchAcked =
+          !reqPatchCommitted && flushed.sync.kind === 'idle' && !row?.pending
+            ? (Object.keys(patch) as (keyof Fields)[]).filter((k) => {
+                if (JSON.stringify(patch[k]) !== JSON.stringify(d.fields[k])) return false
+                return k === 'title'
+                  ? String(cloud.fields[k] ?? '').trim() === String(patch[k] ?? '').trim()
+                  : JSON.stringify(cloud.fields[k]) === JSON.stringify(patch[k])
+              })
+            : []
+        for (const k of patchAcked) d.dirtyFields.delete(k)
+        merge(d, cloud, effMut)
+        if (d.conflict) {
+          for (const k of patchAcked) d.dirtyFields.add(k)
+          return
+        }
+        skipRedundantBomRecalc =
+          hadDirtyMaterials && !d.dirtyFields.has('materials') && d.base.seq !== prevSeq
+        if (captured && captured.seq === prevSeq && d.base.seq !== prevSeq) {
+          captured.seq = d.base.seq
+          captured.revision = d.base.revision
+        } else if (captured && captured.seq === d.base.seq) {
+          captured.revision = d.base.revision
+        }
+        if (flushed.sync.kind !== 'idle') return
+        if (!reqPatchCommitted) {
+          const stillHasUncommittedPatch = (Object.keys(patch) as (keyof Fields)[]).some(
+            (k) =>
+              d.dirtyFields.has(k) && JSON.stringify(patch[k]) === JSON.stringify(d.fields[k]),
+          )
+          if (stillHasUncommittedPatch) return
+          reqPatchCommitted = true
+        }
+        const committedQueuedBom = effMut.seq !== baseMut.seq && d.base.seq !== prevSeq
+        if (committedQueuedBom && !d.dirtyFields.has('materials')) d.editing = false
+        if (committedQueuedBom) {
+          saveReceipts.set(d.base.id, {
+            revision: cloud.revision,
+            snapshotSeq: cloud.seq,
+            savedAt: Date.now(),
+          })
+        }
+      } else if (flushed.sync.kind !== 'idle' || !reqPatchCommitted) {
+        return
+      }
+    }
+    if (recalculate && !skipRedundantBomRecalc && !(await applyPatch(true))) return
+    if (!reqPatchCommitted) return
     synced = true
   } finally {
     d.saving = false
     if (active === d.base.id) draw()
     if (
       synced &&
-      state.sync.kind === 'idle' &&
-      [...d.dirtyFields].some((k) => k !== 'materials') &&
-      !d.conflict
+      (state.sync.kind === 'idle' || state.sync.kind === 'error') &&
+      !d.conflict &&
+      ([...d.dirtyFields].some((k) => k !== 'materials' && !d.uncorrectedRejectedKeys.has(k)) ||
+        [...d.discardedRejectedKeys].some(
+          (k) => k !== 'materials' && d.base.rejectedReuseDraft?.[k] !== undefined,
+        ))
     )
       debounce(d, () => run(() => save(d)))
   }
@@ -2771,6 +3099,14 @@ async function conflict(id: string) {
     const d = editors.get(id)
     const queued = state.sync.kind === 'conflict'
     if (queued) apply(await rpc('project.resolveConflict', { id, keep }), false)
+    if (!keep && d?.base.rejectedReuseDraft) {
+      try {
+        apply(await rpc('project.discardRejectedDraft', { id }), false)
+      } catch {
+        notice(t('sync.error'))
+        return
+      }
+    }
     const cloud = await rpc('project.get', { id, locale })
     modal.close()
     if (d && keep) {
@@ -2778,9 +3114,26 @@ async function conflict(id: string) {
       d.conflict = false
       merge(d, cloud)
       for (const k of d.dirtyFields)
-        if (JSON.stringify(d.fields[k]) === JSON.stringify(cloud.fields[k])) d.dirtyFields.delete(k)
+        if (JSON.stringify(d.fields[k]) === JSON.stringify(effectiveFieldValue(cloud, k))) {
+          d.dirtyFields.delete(k)
+        }
       if (!queued || state.sync.kind === 'idle') await save(d)
-    } else editors.set(id, edit(cloud))
+      if (state.sync.kind === 'idle' && d.base.seq !== null && !d.base.pendingReuseDraft) {
+        d.pendingReuseSync = false
+        d.incompleteDetail = false
+      }
+    } else {
+      if (!keep) delete cloud.rejectedReuseDraft
+      editors.set(
+        id,
+        edit(
+          cloud,
+          Boolean(cloud.pendingReuseDraft),
+          Boolean(cloud.incompleteDetail) ||
+            (!cloud.capabilities && !cloud.check && !cloud.workbench && cloud.seq !== null),
+        ),
+      )
+    }
     draw()
   }
   modal.append(
@@ -2819,12 +3172,24 @@ function workbench(d: Editor) {
         'outline editBomBtn',
       ),
     )
-  if (!d.editing && writable() && !detail.impact.length && fields.materials)
-    heading.append(icon('refresh', t('detail.recalculate'), () => save(d, true)))
+  if (!d.editing && writable() && !detail.impact.length && fields.materials) {
+    const recBtn = icon('refresh', t('detail.recalculate'), () => save(d, true), 'recalcBtn')
+    recBtn.disabled =
+      d.uncorrectedRejectedKeys.size > 0 ||
+      d.saving ||
+      (d.pendingReuseSync && !d.dirtyFields.has('materials'))
+    heading.append(recBtn)
+  }
   if (detail.impact.length) {
     const banner = group('impact', label(t('detail.impactBanner', { n: detail.impact.length }), 'warn'))
-    if (!d.editing && writable())
-      banner.append(button(t('detail.recalculate'), () => save(d, true), 'outline'))
+    if (!d.editing && writable()) {
+      const recBtn = button(t('detail.recalculate'), () => save(d, true), 'outline recalcBtn')
+      recBtn.disabled =
+        d.uncorrectedRejectedKeys.size > 0 ||
+        d.saving ||
+        (d.pendingReuseSync && !d.dirtyFields.has('materials'))
+      banner.append(recBtn)
+    }
     box.append(banner)
   }
   const sync = button(
@@ -2833,13 +3198,22 @@ function workbench(d: Editor) {
     'outline syncBtn',
     t(fields.materials.trim() ? 'bom.syncBtnTitle' : 'bom.syncEmptyToast'),
   )
-  sync.disabled = !fields.materials.trim() || d.dirtyFields.size > 0 || d.saving
+  const hasPendingOrRejected = d.dirtyFields.size > 0 || d.uncorrectedRejectedKeys.size > 0
+  const receiptEl = root.querySelector<HTMLElement>('.classicSaveReceipt')
+  const hasAnyPendingDraft = d.pendingReuseSync || Boolean(d.base.pendingReuseDraft)
+  if (receiptEl) {
+    const hideReceipt = hasPendingOrRejected || hasAnyPendingDraft || d.saving
+    receiptEl.hidden = hideReceipt
+    receiptEl.style.display = hideReceipt ? 'none' : ''
+  }
+  sync.disabled =
+    !fields.materials.trim() || hasPendingOrRejected || d.saving || hasAnyPendingDraft
   const send = button(
     t('dispatch.btn'),
     () => dispatch(state.projects.find((p) => p.id === detail.id)!),
     'outline sendBtn',
   )
-  send.disabled = d.saving || d.dirtyFields.size > 0
+  send.disabled = d.saving || hasPendingOrRejected || hasAnyPendingDraft
   const botRun = botRuns.get(detail.id) ?? null
   const projectRuns = botRunLists.get(detail.id) ?? (botRun ? [botRun] : [])
   const tools = group('localTools', send, sync)
@@ -2856,7 +3230,7 @@ function workbench(d: Editor) {
   }
   bom.append(heading, tools)
   const receipt = saveReceipts.get(detail.id)
-  if (receipt && !d.dirtyFields.size && !d.saving) {
+  if (receipt && !hasPendingOrRejected && !hasAnyPendingDraft && !d.saving) {
     const pill = label(
       t('wb.savedProjectReceipt', { rev: receipt.revision, seq: receipt.snapshotSeq ?? 0 }),
       'swSaveReceipt classicSaveReceipt',
@@ -2928,7 +3302,12 @@ function workbench(d: Editor) {
     const cancelBtn = button(t('action.cancel'), () => requestCancelBomEdit(d, true), 'outline bomCancelBtn')
     cancelBtn.disabled = d.saving
     const saveBtn = button(t('detail.save'), () => save(d, true), 'filled bomSaveBtn')
-    saveBtn.disabled = !fields.materials.trim() || !writable() || d.saving
+    saveBtn.disabled =
+      !fields.materials.trim() ||
+      !writable() ||
+      d.saving ||
+      d.uncorrectedRejectedKeys.size > 0 ||
+      (d.pendingReuseSync && !d.dirtyFields.has('materials'))
     bom.append(hint, textField(fields, 'materials', d), group('bomActions', cancelBtn, saveBtn))
   } else if (detail.check) bom.append(summary(detail.check, detail.fields, botRun))
   else bom.append(fields.materials ? el('pre', '', fields.materials) : label(t('empty')))
@@ -2969,11 +3348,21 @@ function workbench(d: Editor) {
   box.append(bom)
   return box
 }
-function show(detail: Detail) {
+function show(detail: Detail, pendingReuseSync = false) {
+  const incompleteDetail =
+    pendingReuseSync ||
+    Boolean(detail.incompleteDetail) ||
+    (!detail.capabilities && !detail.check && !detail.workbench && detail.seq !== null)
   if (active !== detail.id) leaveWorkbench(active)
   const existing = editors.get(detail.id)
-  if (existing) merge(existing, detail)
-  else editors.set(detail.id, edit(detail))
+  if (existing) {
+    if (pendingReuseSync) existing.pendingReuseSync = true
+    if (incompleteDetail) existing.incompleteDetail = true
+    const row = state.projects.find((p) => p.id === detail.id)
+    reconcilePendingReuse(existing, detail, Boolean(row?.pending))
+    if (detail.rejectedReuseDraft && !detail.pendingReuseDraft) existing.pendingReuseSync = false
+    merge(existing, detail)
+  } else editors.set(detail.id, edit(detail, pendingReuseSync, incompleteDetail))
   creating = false
   active = detail.id
   draw()
@@ -3366,22 +3755,36 @@ async function pull(force: boolean) {
   const data = await rpc('studio.snapshot', { refresh: force, locale })
   apply(data)
   const d = current()
-  if (d && !d.saving && !pendingLocale && state.sync.kind === 'idle' && signed()) {
+  const row = state.projects.find((p) => p.id === active)
+  if (
+    d &&
+    !d.saving &&
+    !pendingLocale &&
+    signed() &&
+    (state.sync.kind === 'idle' ||
+      (state.sync.kind === 'error' &&
+        (!row?.pending || d.pendingReuseSync || Boolean(d.base.pendingReuseDraft))))
+  ) {
     const before = d.base
     const lang = locale
-    const row = state.projects.find((p) => p.id === active)
     const unchanged = Boolean(
       row &&
         row.latest_snapshot_seq === before.seq &&
         row.record_revision === before.revision &&
-        row.title === before.fields.title,
+        row.title === before.fields.title &&
+        !d.incompleteDetail &&
+        !d.pendingReuseSync,
     )
     if (!unchanged || before.capabilities?.save || before.capabilities?.analyze) {
       const cloud = await rpc('project.get', { id: d.base.id, locale })
       if (!d.saving && d === current() && before === d.base && lang === locale) {
+        d.incompleteDetail = false
+        reconcilePendingReuse(d, cloud, Boolean(row?.pending))
+        if (cloud.rejectedReuseDraft && !cloud.pendingReuseDraft) d.pendingReuseSync = false
         if ((cloud.seq ?? 0) > (before.seq ?? 0)) updatedId = d.base.id
         for (const k of d.dirtyFields)
-          if (JSON.stringify(d.fields[k]) === JSON.stringify(cloud.fields[k])) d.dirtyFields.delete(k)
+          if (JSON.stringify(d.fields[k]) === JSON.stringify(effectiveFieldValue(cloud, k)))
+            d.dirtyFields.delete(k)
         merge(d, cloud)
         draw()
       }
