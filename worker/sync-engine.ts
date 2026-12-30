@@ -8,6 +8,12 @@ import {
   UPDATE_COMMAND,
   type AgentKind,
   type Binding,
+  type CommunityBomItem,
+  type CommunityCandidateSummary,
+  type CommunityPublicLicensePolicy,
+  type CommunityPublicSolution,
+  type CommunityPublishReceipt,
+  type CommunitySourceLineage,
   type Dispatch,
   type GitRepo,
   type LaunchEvent,
@@ -172,7 +178,39 @@ const cacheKey = storageKey('studio.cache.projects.v1'),
   linksKey = storageKey('studio.workspaceLinks.v1'),
   localeKey = storageKey('studio.locale.v1'),
   guestKey = storageKey('studio.guestDraft.v1'),
-  updateKey = storageKey('studio.updateCheck.v1')
+  updateKey = storageKey('studio.updateCheck.v1'),
+  lineageKey = storageKey('studio.communityLineage.v1')
+type LineageCache = { session: string; byProject: Record<string, CommunitySourceLineage> }
+function parseCommunityLineage(raw: unknown): CommunitySourceLineage | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  const slug = typeof rec.slug === 'string' ? rec.slug.trim() : ''
+  const revision = typeof rec.revision === 'string' ? rec.revision.trim() : ''
+  if (!slug || !revision) return undefined
+  const revision_label =
+    typeof rec.revision_label === 'string' && rec.revision_label.trim()
+      ? rec.revision_label.trim()
+      : undefined
+  const reused_at =
+    typeof rec.reused_at === 'string' && rec.reused_at.trim() ? rec.reused_at.trim() : undefined
+  return {
+    slug,
+    revision,
+    ...(revision_label ? { revision_label } : {}),
+    ...(reused_at ? { reused_at } : {}),
+  }
+}
+function parseLineageCache(raw: unknown, session: string | null | undefined): Record<string, CommunitySourceLineage> {
+  if (!session || !raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const rec = raw as Record<string, unknown>
+  if (rec.session !== session || !rec.byProject || typeof rec.byProject !== 'object') return {}
+  const out: Record<string, CommunitySourceLineage> = {}
+  for (const [id, entry] of Object.entries(rec.byProject as Record<string, unknown>)) {
+    const parsed = parseCommunityLineage(entry)
+    if (parsed) out[id] = parsed
+  }
+  return out
+}
 const updateTtlMs = 6 * 60 * 60 * 1000
 const updateRetryBackoffMs = 5 * 60 * 1000
 type UpdateCheckState = { checkedAt: number; latestVersion: string | null; dismissedVersion?: string }
@@ -202,8 +240,14 @@ type Remote = {
     requirements_version?: number
     record_revision: number
     studio_preferences?: Preferences
+    community_source?: unknown
+    source_solution?: unknown
+    lineage?: unknown
     requirements: {
       studio_preferences?: Preferences
+      community_source?: unknown
+      source_solution?: unknown
+      lineage?: unknown
       purpose: string | null
       budget: Fields['budget']
       quantity: number | null
@@ -338,13 +382,80 @@ export function engine(
   now = Date.now,
 ) {
   type Capabilities = NonNullable<Detail['capabilities']>
+  const defaultCapabilities = (): Capabilities => ({
+    save: false,
+    analyze: false,
+    conditionalBom: false,
+    communityPublish: false,
+    communityCatalog: false,
+  })
+  const publicCapabilityRetryBackoffMs = 5 * 60 * 1000
   let discovery: Promise<Capabilities> | undefined
+  let discoveredAuth: Capabilities | undefined
+  let discoveredPublicCatalog: boolean | undefined
+  let publicDiscovery: Promise<void> | undefined
+  let lastPublicDiscoveryFailureAt = 0
+  const effectiveCommunityCatalog = () =>
+    Boolean(discoveredAuth?.communityCatalog || discoveredPublicCatalog)
+  const effectiveCommunityPublish = () =>
+    Boolean(auth.view().session && discoveredAuth?.communityPublish)
   function capabilities() {
     if (!call.capabilities) return undefined
-    return discovery ??= call.capabilities().catch(() => {
-      discovery = undefined
-      return { save: false, analyze: false, conditionalBom: false }
-    })
+    if (!discovery) {
+      const prevCatalog = effectiveCommunityCatalog()
+      const prevPublish = effectiveCommunityPublish()
+      const probe = call
+        .capabilities()
+        .then((raw) => {
+          const normalized: Capabilities = {
+            save: Boolean(raw.save),
+            analyze: Boolean(raw.analyze),
+            conditionalBom: Boolean(raw.conditionalBom),
+            communityPublish: Boolean(raw.communityPublish),
+            communityCatalog: Boolean(raw.communityCatalog),
+          }
+          if (discovery === probe) {
+            discoveredAuth = normalized
+            if (
+              !closed &&
+              (prevCatalog !== effectiveCommunityCatalog() || prevPublish !== effectiveCommunityPublish())
+            ) {
+              notify()
+            }
+          }
+          return normalized
+        })
+        .catch(() => {
+          if (discovery === probe) discovery = undefined
+          return defaultCapabilities()
+        })
+      discovery = probe
+    }
+    return discovery
+  }
+  function probePublicCapabilities(force = false): Promise<void> {
+    if (!call.publicCapabilities || closed) return Promise.resolve()
+    if (publicDiscovery) return publicDiscovery
+    if (!force) {
+      if (discoveredPublicCatalog !== undefined) return Promise.resolve()
+      if (lastPublicDiscoveryFailureAt && now() - lastPublicDiscoveryFailureAt < publicCapabilityRetryBackoffMs)
+        return Promise.resolve()
+    }
+    const prevCatalog = effectiveCommunityCatalog()
+    publicDiscovery = (async () => {
+      try {
+        const res = await call.publicCapabilities(updateAbort.signal)
+        if (closed) return
+        discoveredPublicCatalog = Boolean(res?.communityCatalog)
+        lastPublicDiscoveryFailureAt = 0
+        if (prevCatalog !== effectiveCommunityCatalog()) notify()
+      } catch {
+        lastPublicDiscoveryFailureAt = now()
+      } finally {
+        publicDiscovery = undefined
+      }
+    })()
+    return publicDiscovery
   }
   const runId = crypto.randomUUID()
   let seq = 0,
@@ -365,7 +476,41 @@ export function engine(
     lastUpdateFailureAt = 0
   const updateAbort = new AbortController()
   let links: Record<string, string> = {},
-    connections: Record<string, string> = {}
+    connections: Record<string, string> = {},
+    communityLineage: Record<string, CommunitySourceLineage> = {}
+  const saveLineageCache = () => {
+    const session = auth.view().session
+    if (!session) return Promise.resolve()
+    const payload: LineageCache = { session, byProject: communityLineage }
+    return Promise.resolve(storage.set(lineageKey, payload)).catch(() => {})
+  }
+  function extractSourceLineage(remote: Remote, id: string): CommunitySourceLineage | undefined {
+    const wbExt =
+      remote.workbench &&
+      typeof remote.workbench === 'object' &&
+      'workbench_revision' in remote.workbench &&
+      remote.workbench.extensions &&
+      typeof remote.workbench.extensions === 'object'
+        ? (remote.workbench.extensions as Record<string, unknown>).community_source
+        : undefined
+    const cloud =
+      parseCommunityLineage(remote.project.community_source) ??
+      parseCommunityLineage(remote.project.source_solution) ??
+      parseCommunityLineage(remote.project.lineage) ??
+      parseCommunityLineage(remote.project.requirements.community_source) ??
+      parseCommunityLineage(remote.project.requirements.source_solution) ??
+      parseCommunityLineage(remote.project.requirements.lineage) ??
+      parseCommunityLineage(wbExt)
+    if (cloud) {
+      if (id in communityLineage) {
+        delete communityLineage[id]
+        void saveLineageCache()
+      }
+      return { ...cloud, persistence: 'cloud' }
+    }
+    const local = communityLineage[id]
+    return local ? { ...local, persistence: 'local_unpersisted' } : undefined
+  }
   const storage = api.storage
   const botStore = createBotLoopStore(storage)
   function visibleUpdate(): Snapshot['update'] {
@@ -440,6 +585,7 @@ export function engine(
         projects = cached.projects
         connections = cached.connections
       }
+      communityLineage = parseLineageCache(await storage.get(lineageKey), auth.view().session)
       await reconcile()
     }
     return Boolean(recovered)
@@ -465,6 +611,8 @@ export function engine(
         canLaunchAgent: api.host.has('agent.launch'),
         canSendTerminal: api.host.has('terminal.sendText'),
         canOpenEditor: api.host.has('editor.open'),
+        communityCatalog: effectiveCommunityCatalog(),
+        communityPublish: effectiveCommunityPublish(),
       },
       guest,
       savedLocale,
@@ -626,6 +774,7 @@ export function engine(
       connections = cached.connections
     }
     links = ((await storage.get(linksKey)) as typeof links) ?? {}
+    communityLineage = parseLineageCache(await storage.get(lineageKey), auth.view().session)
     queue = ((await storage.get(queueKey)) as Pending[]) ?? []
     guest = ((await storage.get(guestKey)) as Draft) ?? undefined
     updateState = parseUpdateState(await storage.get(updateKey))
@@ -670,16 +819,19 @@ export function engine(
   }
   async function clear() {
     discovery = undefined
+    discoveredAuth = undefined
     mutationVersion++
     quickRunSeq++
     projects = []
     connections = {}
+    communityLineage = {}
     last = 0
     sync = { kind: 'idle' }
     openId = undefined
     await botStore.clearAll()
     await reconcile()
     await storage.delete(cacheKey)
+    await storage.delete(lineageKey)
   }
   const cache = () =>
     storage.set(cacheKey, { session: auth.view().session, projects, connections, fetchedAt: Date.now() })
@@ -886,6 +1038,7 @@ export function engine(
         if (line.quote) line.quote.shippingCountry ??= fields.country || null
       }
       row.keywords = materials.slice(0, 1500)
+      const sourceLineage = extractSourceLineage(remote, id)
       return {
         id,
         enclosure: saved?.input?.enclosure_constraints
@@ -893,7 +1046,16 @@ export function engine(
           : undefined,
         revision: project.record_revision,
         seq,
-        ...(!snapshotSeq ? { workbench: remote.workbench, capabilities: await capabilities() } : {}),
+        ...(sourceLineage ? { sourceLineage } : {}),
+        ...(!snapshotSeq
+          ? {
+              workbench: remote.workbench,
+              capabilities: await capabilities()?.then((caps) => ({
+                ...caps,
+                communityCatalog: Boolean(caps.communityCatalog || discoveredPublicCatalog),
+              })),
+            }
+          : {}),
         fields,
         history: [],
         impact: [...impact.values()],
@@ -1167,16 +1329,19 @@ export function engine(
   async function runRefresh(force = false, login = false) {
     try {
       void checkForUpdate()
+      void probePublicCapabilities(force)
       await work().catch(() => {})
       if (!auth.view().session) await hydrateAuth()
       else await auth.retryPersist?.()
       const startSession = auth.view().session
       const startMutationVersion = mutationVersion
       if (!startSession || (!force && !login && now() - last < 5000)) return snapshot()
+      if (force || login) discovery = undefined
       const [, rows, connData] = await Promise.all([
         auth.identify(),
         fetchProjectsList(),
         fetchConnectionsList(),
+        capabilities()?.catch(() => undefined),
       ])
       if (auth.view().session !== startSession || mutationVersion !== startMutationVersion) return snapshot()
       const applied = await applyProjects(rows, connData, startMutationVersion)
@@ -1330,6 +1495,10 @@ export function engine(
     requireWrite()
     if (confirm !== true || typeof id !== 'string' || !send) throw new Failure(400)
     await auth.authorize((token) => send('/api/studio/trash/purge', { project_id: id, confirm }, token))
+    if (id in communityLineage) {
+      delete communityLineage[id]
+      await saveLineageCache()
+    }
     mutationVersion++
     await list()
     return snapshot()
@@ -1880,6 +2049,440 @@ export function engine(
       return false
     return (await api.host.call('workspace.open', { workspaceId })).opened
   }
+  const publicLicenses = new Set<CommunityPublicLicensePolicy>(['cc_by_4_0', 'mit', 'cern_ohl_p_2'])
+  function quoteCsvCell(value: string) {
+    return /[",\r\n]|\\$/.test(value) ? '"' + value.replaceAll('"', '""') + '"' : value
+  }
+  function communityBomToCsv(items: CommunityBomItem[], locale: Locale) {
+    const header =
+      locale === 'zh' ? '名称,数量,型号,采购状态,备注' : 'name,quantity,mpn,purchase,notes'
+    const optionalLabel = locale === 'zh' ? '可选' : 'optional'
+    const rows = items
+      .filter((item) => item && (item.name_zh || item.name_en || item.mpn || item.role))
+      .map((item) => {
+        const rawName = (
+          (locale === 'zh' ? item.name_zh || item.name_en : item.name_en || item.name_zh) || item.role
+        )
+          .replace(/[\r\n]+/g, ' ')
+          .trim()
+        const qty = Number.isFinite(item.qty) && item.qty > 0 ? Math.trunc(item.qty) : 1
+        const sku = (item.mpn || item.part_id || '').replace(/[\r\n]+/g, ' ').trim()
+        const purchase = item.required === false ? optionalLabel : ''
+        const notes = (item.notes ?? '').trim()
+        return [
+          quoteCsvCell(rawName),
+          String(qty),
+          quoteCsvCell(sku),
+          quoteCsvCell(purchase),
+          quoteCsvCell(notes),
+        ].join(',')
+      })
+    return rows.length ? [header, ...rows].join('\n') : ''
+  }
+  async function searchCommunity(
+    v: Requests['community.search'][0],
+  ): Promise<Requests['community.search'][1]> {
+    if (!send) return { ok: false, error: 'unavailable' }
+    const slug = v?.slug?.trim() ?? ''
+    const query = v?.query?.trim() ?? ''
+    if (query.length > 200) return { ok: false, error: 'invalid_query' }
+    const params = new URLSearchParams()
+    if (slug) params.set('slug', slug)
+    else if (query) params.set('q', query)
+    const qs = params.toString()
+    const path = (qs ? `/api/solutions/public?${qs}` : '/api/solutions/public') as
+      | '/api/solutions/public'
+      | `/api/solutions/public?${string}`
+    try {
+      type PublicRes = {
+        ok?: boolean
+        query?: string
+        total?: number
+        solution?: CommunityPublicSolution
+        solutions?: CommunityPublicSolution[]
+      }
+      const data = auth.view().session
+        ? await auth
+            .authorize((access) => send<PublicRes>(path, undefined, access))
+            .catch(() => send<PublicRes>(path))
+        : await send<PublicRes>(path)
+      if (slug) {
+        if (!data.solution) return { ok: false, error: 'not_found' }
+        return { ok: true, query: slug, total: 1, solutions: [data.solution] }
+      }
+      const list = Array.isArray(data.solutions) ? data.solutions : []
+      return {
+        ok: true,
+        query: typeof data.query === 'string' ? data.query : query,
+        total: typeof data.total === 'number' ? data.total : list.length,
+        solutions: list,
+      }
+    } catch (error) {
+      if (error instanceof Failure) {
+        if (error.status === 429 || error.message === 'RATE_LIMITED')
+          return { ok: false, error: 'rate_limited' }
+        if (error.status === 400 || error.message === 'INVALID_QUERY')
+          return { ok: false, error: 'invalid_query' }
+        if (error.status === 404 && error.message === 'SOLUTION_NOT_FOUND')
+          return { ok: false, error: 'not_found' }
+      }
+      return { ok: false, error: 'unavailable' }
+    }
+  }
+  async function reuseCommunity(
+    v: Requests['community.reuse'][0],
+  ): Promise<Requests['community.reuse'][1]> {
+    if (!auth.view().session) return { ok: false, error: 'sign_in_required' }
+    if (!auth.view().canWrite) return { ok: false, error: 'missing_project_write_scope' }
+    const slug = v.slug.trim()
+    if (!slug) return { ok: false, error: 'not_found' }
+    const requestedRevision = v.revision.trim()
+    const lookup = await searchCommunity({ slug })
+    if (!lookup.ok) return { ok: false, error: lookup.error === 'not_found' ? 'not_found' : 'unavailable' }
+    const sol = lookup.solutions[0]
+    if (!sol) return { ok: false, error: 'not_found' }
+    const authoritativeRevision = (sol.revision || '').trim()
+    if (!authoritativeRevision) return { ok: false, error: 'unavailable' }
+    if (requestedRevision && requestedRevision !== authoritativeRevision) {
+      return {
+        ok: false,
+        error: 'revision_changed',
+        requestedRevision,
+        currentRevision: authoritativeRevision,
+      }
+    }
+    const bomItems = Array.isArray(sol.bom_items) ? sol.bom_items : []
+    const materials = communityBomToCsv(bomItems, v.locale)
+    if (!materials) return { ok: false, error: 'empty_bom' }
+    const authoritativeSlug = (sol.slug || slug).trim()
+    const title = (
+      (v.locale === 'zh' ? sol.title_zh || sol.title_en : sol.title_en || sol.title_zh) ||
+      authoritativeSlug
+    ).trim()
+    const summary = (
+      (v.locale === 'zh' ? sol.summary_zh || sol.summary_en : sol.summary_en || sol.summary_zh) ||
+      ''
+    ).trim()
+    const defaultCountry = (sol.default_country || '').trim()
+    const revTag = authoritativeRevision.startsWith('v') ? authoritativeRevision : `v${authoritativeRevision}`
+    const safeTitle = (title || authoritativeSlug).slice(0, 96)
+    const lineage =
+      v.locale === 'zh'
+        ? `复用自社区方案 ${authoritativeSlug}@${revTag}`
+        : `Reused from community solution ${authoritativeSlug}@${revTag}`
+    const purpose = summary ? `${lineage} — ${summary}`.slice(0, 480) : lineage
+    try {
+      let created = await create({
+        fields: {
+          ...blank,
+          title: safeTitle,
+          purpose,
+          country: defaultCountry,
+          qty: 1,
+          materials,
+        },
+        locale: v.locale,
+        requestKey: v.requestKey,
+      })
+      const pendingForProject = queue.some((entry) => entry.id === created.id)
+      const bomPersisted =
+        sync.kind === 'idle' &&
+        !pendingForProject &&
+        (created.seq !== null || Boolean(created.fields.materials.trim()))
+      if (!bomPersisted) {
+        if (
+          pendingForProject &&
+          !queue.some((entry) => entry.id === created.id && entry.patch.materials !== undefined)
+        ) {
+          queue.push({
+            id: created.id,
+            revision: created.revision,
+            previousTitle: created.fields.title,
+            seq: created.seq,
+            locale: v.locale,
+            requestKey: v.requestKey + '-bom',
+            patch: { materials },
+          })
+          await storage.set(queueKey, queue)
+          if (sync.kind === 'offline') {
+            sync = {
+              kind: 'offline',
+              pendingCount: queue.filter((entry) => projects.some((p) => p.id === entry.id)).length,
+            }
+          }
+          notify()
+        }
+        return { ok: false, error: 'unavailable' }
+      }
+      const lineageWire: CommunitySourceLineage = {
+        slug: authoritativeSlug,
+        revision: authoritativeRevision,
+        revision_label: (sol.revision_label || authoritativeRevision).trim(),
+        reused_at: new Date(now()).toISOString(),
+      }
+      let persistedInCloud = false
+      if (
+        created.workbench &&
+        typeof created.workbench === 'object' &&
+        'workbench_revision' in created.workbench &&
+        created.capabilities?.save
+      ) {
+        const wb = created.workbench
+        const savedWb = await saveWorkbench({
+          projectId: created.id,
+          snapshotSeq: created.seq,
+          revision: created.revision,
+          workbenchRevision: wb.workbench_revision,
+          requestKey: v.requestKey + '-lineage',
+          changes: [],
+          extensions: {
+            ...(wb.extensions ?? {}),
+            community_source: lineageWire,
+          },
+        }).catch(() => null)
+        const confirmed =
+          savedWb &&
+          'workbench' in savedWb &&
+          savedWb.workbench &&
+          typeof savedWb.workbench === 'object' &&
+          'extensions' in savedWb.workbench &&
+          savedWb.workbench.extensions &&
+          typeof savedWb.workbench.extensions === 'object'
+            ? parseCommunityLineage(
+                (savedWb.workbench.extensions as Record<string, unknown>).community_source,
+              )
+            : undefined
+        if (savedWb && 'workbench' in savedWb) {
+          created = {
+            ...created,
+            workbench: savedWb.workbench,
+          }
+        }
+        if (confirmed && confirmed.slug === authoritativeSlug && confirmed.revision === authoritativeRevision) {
+          persistedInCloud = true
+        }
+      }
+      if (persistedInCloud) {
+        if (created.id in communityLineage) {
+          delete communityLineage[created.id]
+          await saveLineageCache()
+        }
+      } else {
+        communityLineage[created.id] = lineageWire
+        await saveLineageCache()
+      }
+      const sourceLineage: CommunitySourceLineage = {
+        ...lineageWire,
+        persistence: persistedInCloud ? 'cloud' : 'local_unpersisted',
+      }
+      return {
+        ok: true,
+        detail: { ...created, sourceLineage },
+        sourceSlug: authoritativeSlug,
+        sourceRevision: authoritativeRevision,
+        lineagePersisted: persistedInCloud,
+      }
+    } catch (error) {
+      if (error instanceof Failure && error.message === 'missing_project_write_scope') {
+        return { ok: false, error: 'missing_project_write_scope' }
+      }
+      return { ok: false, error: 'unavailable' }
+    }
+  }
+  async function getCommunityPublishStatus(
+    v: Requests['community.publishStatus'][0],
+  ): Promise<Requests['community.publishStatus'][1]> {
+    if (!auth.view().session) return { ok: false, error: 'sign_in_required' }
+    if (!send) return { ok: false, error: 'unavailable' }
+    const projectId = v.projectId.trim()
+    if (!projectId) return { ok: false, error: 'unavailable' }
+    const qs = new URLSearchParams({ project_id: projectId }).toString()
+    const path = `/api/solutions/candidates?${qs}` as `/api/solutions/candidates?${string}`
+    try {
+      const data = await auth.authorize((access) =>
+        send<{ candidates?: CommunityCandidateSummary[] }>(path, undefined, access),
+      )
+      const candidates = Array.isArray(data.candidates) ? data.candidates : []
+      let receipts: CommunityPublishReceipt[] = []
+      const targetSolutionId = v.solutionId?.trim() || candidates[0]?.solution_id || ''
+      if (targetSolutionId) {
+        const receiptQs = new URLSearchParams({
+          project_id: projectId,
+          solution_id: targetSolutionId,
+        }).toString()
+        const receiptPath =
+          `/api/solutions/candidates/publish?${receiptQs}` as `/api/solutions/candidates/publish?${string}`
+        const receiptData = await auth
+          .authorize((access) => send<{ receipts?: CommunityPublishReceipt[] }>(receiptPath, undefined, access))
+          .catch(() => null)
+        if (receiptData && Array.isArray(receiptData.receipts)) {
+          receipts = receiptData.receipts
+        }
+      }
+      return { ok: true, candidates, receipts }
+    } catch (error) {
+      if (error instanceof Failure) {
+        if (
+          error.status === 401 ||
+          error.message === 'unauthenticated' ||
+          error.message === 'invalid_origin'
+        ) {
+          return { ok: false, error: 'web_auth_required' }
+        }
+      }
+      return { ok: false, error: 'unavailable' }
+    }
+  }
+  async function requestCommunityPublish(
+    v: Requests['community.publishRequest'][0],
+  ): Promise<Requests['community.publishRequest'][1]> {
+    if (!auth.view().session) return { ok: false, error: 'sign_in_required' }
+    if (!v.explicitPublicConsent || !v.licenseAcknowledged || !v.unverifiedNoticeAcknowledged) {
+      return { ok: false, error: 'consent_required' }
+    }
+    if (!publicLicenses.has(v.licensePolicy)) {
+      return { ok: false, error: 'license_not_eligible' }
+    }
+    const reviewedSha = v.reviewedProjectionSha256?.trim() ?? ''
+    if (!reviewedSha) {
+      return { ok: false, error: 'projection_changed' }
+    }
+    if (!send) return { ok: false, error: 'unavailable' }
+    const displayName = v.anonymous
+      ? 'ThingWeave Community Member'
+      : v.authorDisplayName?.trim() || undefined
+    try {
+      const data = await auth.authorize((access) =>
+        send<{
+          ok?: boolean
+          publish_request?: {
+            solution_id: string
+            revision: string
+            slug: string
+            community_publish_state: 'pending_public_review'
+            request: {
+              request_id: string
+              author_display_name: string
+              license_spdx: string
+            }
+          }
+        }>(
+          '/api/solutions/candidates/publish',
+          {
+            action: 'request_public_review',
+            project_id: v.projectId,
+            solution_id: v.solutionId,
+            revision: v.revision,
+            reviewed_projection_sha256: reviewedSha,
+            license_policy: v.licensePolicy,
+            explicit_public_consent: true,
+            license_acknowledged: true,
+            unverified_notice_acknowledged: true,
+            ...(displayName ? { author_display_name: displayName } : {}),
+            ...(v.reason?.trim() ? { reason: v.reason.trim() } : {}),
+          },
+          access,
+        ),
+      )
+      const req = data.publish_request
+      if (!req) return { ok: false, error: 'unavailable' }
+      return {
+        ok: true,
+        solutionId: req.solution_id,
+        revision: req.revision,
+        slug: req.slug,
+        communityPublishState: 'pending_public_review',
+        requestId: req.request.request_id,
+        authorDisplayName: req.request.author_display_name,
+        licenseSpdx: req.request.license_spdx,
+      }
+    } catch (error) {
+      if (error instanceof Failure) {
+        switch (error.message) {
+          case 'PUBLIC_CONSENT_REQUIRED':
+          case 'LICENSE_ACK_REQUIRED':
+          case 'UNVERIFIED_NOTICE_ACK_REQUIRED':
+            return { ok: false, error: 'consent_required' }
+          case 'LICENSE_NOT_PUBLIC_ELIGIBLE':
+            return { ok: false, error: 'license_not_eligible' }
+          case 'INVALID_AUTHOR_DISPLAY_NAME':
+            return { ok: false, error: 'invalid_author_name' }
+          case 'PROJECTION_CHANGED_RE_REVIEW_REQUIRED':
+            return { ok: false, error: 'projection_changed' }
+          case 'CANDIDATE_ALREADY_PUBLISHED':
+            return { ok: false, error: 'already_published' }
+          case 'CANDIDATE_ARCHIVED':
+            return { ok: false, error: 'archived' }
+          case 'CANDIDATE_NOT_FOUND':
+            return { ok: false, error: 'not_found' }
+          case 'unauthenticated':
+          case 'invalid_origin':
+            return { ok: false, error: 'web_auth_required' }
+          default:
+            if (error.status === 401) return { ok: false, error: 'web_auth_required' }
+            if (error.status === 404) return { ok: false, error: 'not_found' }
+        }
+      }
+      return { ok: false, error: 'unavailable' }
+    }
+  }
+  async function unpublishCommunity(
+    v: Requests['community.unpublish'][0],
+  ): Promise<Requests['community.unpublish'][1]> {
+    if (!auth.view().session) return { ok: false, error: 'sign_in_required' }
+    if (!send) return { ok: false, error: 'unavailable' }
+    try {
+      const data = await auth.authorize((access) =>
+        send<{
+          ok?: boolean
+          unpublish?: {
+            solution_id: string
+            revision: string
+            community_publish_state: 'withdrawn'
+            receipt?: { receipt_id?: string } | null
+          }
+        }>(
+          '/api/solutions/candidates/unpublish',
+          {
+            project_id: v.projectId,
+            solution_id: v.solutionId,
+            ...(v.revision ? { revision: v.revision } : {}),
+            ...(v.reason?.trim() ? { reason: v.reason.trim() } : {}),
+          },
+          access,
+        ),
+      )
+      const res = data.unpublish
+      if (!res) return { ok: false, error: 'unavailable' }
+      return {
+        ok: true,
+        solutionId: res.solution_id,
+        revision: res.revision,
+        communityPublishState: 'withdrawn',
+        receiptId: res.receipt?.receipt_id ?? null,
+      }
+    } catch (error) {
+      if (error instanceof Failure) {
+        switch (error.message) {
+          case 'SOLUTION_ALREADY_WITHDRAWN':
+          case 'SOLUTION_ALREADY_ARCHIVED':
+            return { ok: false, error: 'already_withdrawn' }
+          case 'UNPUBLISH_NOT_AUTHORIZED':
+            return { ok: false, error: 'not_authorized' }
+          case 'CANDIDATE_NOT_FOUND':
+            return { ok: false, error: 'not_found' }
+          case 'unauthenticated':
+          case 'invalid_origin':
+            return { ok: false, error: 'web_auth_required' }
+          default:
+            if (error.status === 401) return { ok: false, error: 'web_auth_required' }
+            if (error.status === 403) return { ok: false, error: 'not_authorized' }
+            if (error.status === 404) return { ok: false, error: 'not_found' }
+        }
+      }
+      return { ok: false, error: 'unavailable' }
+    }
+  }
   return {
     init,
     bindings,
@@ -1916,8 +2519,14 @@ export function engine(
     archive,
     link,
     open,
+    searchCommunity,
+    reuseCommunity,
+    getCommunityPublishStatus,
+    requestCommunityPublish,
+    unpublishCommunity,
     fail,
     checkForUpdate,
+    probePublicCapabilities,
     dismissUpdate,
     hydrateAuth,
     retryAuth,

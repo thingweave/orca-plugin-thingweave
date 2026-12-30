@@ -266,6 +266,8 @@ export type Part = {
   designator?: string
   locked?: boolean
   notes?: string
+  purchase?: string
+  required?: boolean
 }
 
 function parts(raw: string): Part[] {
@@ -277,8 +279,10 @@ function parts(raw: string): Part[] {
 export function bomCsv(source: string | Part[]) {
   const items = typeof source === 'string' ? parts(source) : source
   const quote = (s = '') => (/[",\r\n]|\\$/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s)
-  const rows = items.map((p) =>
-    [
+  const purchaseOf = (p: Part) => p.purchase?.trim() || (p.required === false ? 'optional' : '')
+  const includePurchase = items.some((p) => Boolean(purchaseOf(p)))
+  const rows = items.map((p) => {
+    const cols = [
       quote(p.name),
       p.quantity ?? 1,
       quote(p.mpn),
@@ -287,9 +291,14 @@ export function bomCsv(source: string | Part[]) {
       quote(p.designator),
       p.locked ? 'true' : '',
       quote(p.notes),
-    ].join(','),
-  )
-  return ['name,quantity,mpn,supplier_part,supplier,designator,locked,notes', ...rows, ''].join('\n')
+    ]
+    if (includePurchase) cols.push(quote(purchaseOf(p)))
+    return cols.join(',')
+  })
+  const header = includePurchase
+    ? 'name,quantity,mpn,supplier_part,supplier,designator,locked,notes,purchase'
+    : 'name,quantity,mpn,supplier_part,supplier,designator,locked,notes'
+  return [header, ...rows, ''].join('\n')
 }
 
 export function taskBrief(d: Detail, task: Task, terminal = false, confirmOnly = false) {

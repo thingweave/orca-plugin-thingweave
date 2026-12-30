@@ -21,6 +21,13 @@ export function createThingWeaveClient({
       | '/api/studio/trash/purge'
       | '/api/studio/trash/empty'
       | '/api/plugin-release/orca'
+      | '/api/solutions/public'
+      | `/api/solutions/public?${string}`
+      | '/api/solutions/candidates'
+      | `/api/solutions/candidates?${string}`
+      | '/api/solutions/candidates/publish'
+      | `/api/solutions/candidates/publish?${string}`
+      | '/api/solutions/candidates/unpublish'
       | '/oauth/register'
       | '/oauth/token'
       | '/oauth/studio-handoff/start'
@@ -33,10 +40,25 @@ export function createThingWeaveClient({
     signal?: AbortSignal,
   ): Promise<T> {
     const isHandoff = path.startsWith('/oauth/studio-handoff/')
+    const isSolutionsPublic = path === '/api/solutions/public' || path.startsWith('/api/solutions/public?')
+    const isSolutionsCandidate =
+      path === '/api/solutions/candidates' ||
+      path.startsWith('/api/solutions/candidates?') ||
+      path === '/api/solutions/candidates/publish' ||
+      path.startsWith('/api/solutions/candidates/publish?') ||
+      path === '/api/solutions/candidates/unpublish'
     const headers = new Headers({ Accept: 'application/json, text/event-stream' })
-    if (path === '/mcp/whoami' || path === '/api/plugin-release/orca' || isHandoff)
+    if (
+      path === '/mcp/whoami' ||
+      path === '/api/plugin-release/orca' ||
+      isHandoff ||
+      isSolutionsPublic ||
+      isSolutionsCandidate
+    )
       headers.set('Accept', 'application/json')
-    if (path.startsWith('/api/studio/') || isHandoff) headers.set('X-ThingWeave-Studio', '1')
+    if (path.startsWith('/api/studio/') || isHandoff || isSolutionsCandidate)
+      headers.set('X-ThingWeave-Studio', '1')
+    if (isSolutionsCandidate && body) headers.set('Origin', origin)
     if (testOptOut) for (const name of ['X-ThingWeave-Test-Opt-Out', 'DNT', 'Sec-GPC']) headers.set(name, '1')
     if (access && path !== '/mcp/public' && path !== '/api/plugin-release/orca' && !isHandoff)
       headers.set('Authorization', 'Bearer ' + access)
@@ -97,25 +119,51 @@ export function createThingWeaveClient({
       data = null
     }
     const errorCode =
-      typeof data?.error === 'string'
-        ? data.error
-        : typeof data?.status === 'string'
-          ? data.status
-          : undefined
+      typeof data?.code === 'string'
+        ? data.code
+        : typeof data?.error === 'string'
+          ? data.error
+          : typeof data?.status === 'string'
+            ? data.status
+            : undefined
+    const safeCommunityCodes = new Set([
+      'LICENSE_NOT_PUBLIC_ELIGIBLE',
+      'PUBLIC_CONSENT_REQUIRED',
+      'LICENSE_ACK_REQUIRED',
+      'UNVERIFIED_NOTICE_ACK_REQUIRED',
+      'PROJECTION_CHANGED_RE_REVIEW_REQUIRED',
+      'INVALID_AUTHOR_DISPLAY_NAME',
+      'CANDIDATE_ALREADY_PUBLISHED',
+      'CANDIDATE_ARCHIVED',
+      'CANDIDATE_NOT_FOUND',
+      'UNPUBLISH_NOT_AUTHORIZED',
+      'SOLUTION_ALREADY_WITHDRAWN',
+      'SOLUTION_ALREADY_ARCHIVED',
+      'REVISION_NOT_PUBLISHED_OR_PENDING',
+      'SOLUTION_NOT_FOUND',
+      'RATE_LIMITED',
+      'INVALID_QUERY',
+      'PUBLIC_SOLUTIONS_UNAVAILABLE',
+      'REVIEWER_PERMISSION_REQUIRED',
+      'unauthenticated',
+      'invalid_origin',
+    ])
     const safeErrorCode =
-      response.status === 400 && errorCode === 'invalid_grant'
-        ? 'invalid_grant'
-        : response.status === 401 && errorCode === 'invalid_client'
-          ? 'invalid_client'
-          : response.status === 403 && errorCode === 'studio_client_required'
-            ? 'studio_client_required'
-            : response.status === 403 && errorCode === 'invalid_handoff_secret'
-              ? 'invalid_handoff_secret'
-              : response.status === 404 && errorCode === 'expired'
-                ? 'expired'
-                : response.status === 409 && errorCode === 'handoff_exists'
-                  ? 'handoff_exists'
-                  : undefined
+      (isSolutionsPublic || isSolutionsCandidate) && errorCode && safeCommunityCodes.has(errorCode)
+        ? errorCode
+        : response.status === 400 && errorCode === 'invalid_grant'
+          ? 'invalid_grant'
+          : response.status === 401 && errorCode === 'invalid_client'
+            ? 'invalid_client'
+            : response.status === 403 && errorCode === 'studio_client_required'
+              ? 'studio_client_required'
+              : response.status === 403 && errorCode === 'invalid_handoff_secret'
+                ? 'invalid_handoff_secret'
+                : response.status === 404 && errorCode === 'expired'
+                  ? 'expired'
+                  : response.status === 409 && errorCode === 'handoff_exists'
+                    ? 'handoff_exists'
+                    : undefined
     const statusOk =
       path === '/oauth/studio-handoff/start'
         ? response.status === 201
@@ -130,11 +178,24 @@ export function createThingWeaveClient({
   return send
 }
 export type Send = ReturnType<typeof createThingWeaveClient>
+const communityPublishTools = new Set([
+  'solution_publish_prepare',
+  'solution_candidate_publish',
+  'community_solution_publish',
+])
+const communityCatalogTools = new Set([
+  'search_community_solutions',
+  'get_community_solution',
+  'solutions_public_search',
+  'public_solutions_search',
+])
 export function mcp(send: Send, authorize: <T>(request: (access: string) => Promise<T>) => Promise<T>) {
+  type Tool = { name: string; inputSchema?: { properties?: Record<string, unknown> } }
+  const hasAnyTool = (tools: Map<string, Tool>, names: Set<string>) =>
+    [...names].some((name) => tools.has(name))
   async function capabilities() {
-    type Tool = { name: string; inputSchema?: { properties?: Record<string, unknown> } }
     const response = await authorize((access) =>
-      send<{ result: { tools: Tool[] } }>(
+      send<{ result?: { tools?: Tool[] } }>(
         '/mcp',
         {
           jsonrpc: '2.0',
@@ -145,12 +206,31 @@ export function mcp(send: Send, authorize: <T>(request: (access: string) => Prom
         access,
       ),
     )
-    const tools = new Map(response.result.tools.map((tool) => [tool.name, tool]))
+    const tools = new Map((response.result?.tools ?? []).map((tool) => [tool.name, tool]))
     const fields = tools.get('localize_hardware_bom')?.inputSchema?.properties ?? {}
     return {
       save: tools.has('workbench_save'),
       analyze: tools.has('workbench_analyze_relations'),
       conditionalBom: 'expected_version' in fields && 'expected_snapshot_seq' in fields,
+      communityPublish: hasAnyTool(tools, communityPublishTools),
+      communityCatalog: hasAnyTool(tools, communityCatalogTools),
+    }
+  }
+  async function publicCapabilities(signal?: AbortSignal) {
+    const response = await send<{ result?: { tools?: Tool[] } }>(
+      '/mcp/public',
+      {
+        jsonrpc: '2.0',
+        id: crypto.randomUUID(),
+        method: 'tools/list',
+        params: {},
+      },
+      undefined,
+      signal,
+    )
+    const tools = new Map((response.result?.tools ?? []).map((tool) => [tool.name, tool]))
+    return {
+      communityCatalog: hasAnyTool(tools, communityCatalogTools),
     }
   }
   async function call<T>(name: string, args: object = {}, guest = false, signal?: AbortSignal): Promise<T> {
@@ -184,5 +264,5 @@ export function mcp(send: Send, authorize: <T>(request: (access: string) => Prom
     if (!result?.structuredContent) throw new Failure(502)
     return result.structuredContent
   }
-  return Object.assign(call, { capabilities })
+  return Object.assign(call, { capabilities, publicCapabilities })
 }

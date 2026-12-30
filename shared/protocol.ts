@@ -9,7 +9,7 @@ import type {
 } from './bot-loop-contract.ts'
 import type { SystemWorkbenchPayload } from './workbench-model.ts'
 
-export const STUDIO_VERSION = '0.12.0'
+export const STUDIO_VERSION = '0.13.0'
 export const UPDATE_COMMAND = 'orca plugin update thingweave.thingweave'
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/
 export function compareSemver(a: string, b: string): -1 | 0 | 1 | null {
@@ -221,6 +221,14 @@ export type Check = {
     match: boolean
   }[]
 }
+export type CommunitySourceLineagePersistence = 'cloud' | 'local_unpersisted'
+export type CommunitySourceLineage = {
+  slug: string
+  revision: string
+  revision_label?: string
+  reused_at?: string
+  persistence?: CommunitySourceLineagePersistence
+}
 export type Detail = {
   enclosure?: string
   id: string
@@ -230,12 +238,201 @@ export type Detail = {
   check?: Check
   impact: string[]
   history: { snapshot_seq: number; created_at: string }[]
+  sourceLineage?: CommunitySourceLineage
   workbench?:
     | SystemWorkbenchPayload
     | CloudWorkbench
     | { schemaVersion: number; read_only: true; raw_text: string }
-  capabilities?: { save: boolean; analyze: boolean; conditionalBom: boolean }
+  capabilities?: {
+    save: boolean
+    analyze: boolean
+    conditionalBom: boolean
+    communityPublish?: boolean
+    communityCatalog?: boolean
+  }
 }
+export type CommunityPublicLicensePolicy = 'cc_by_4_0' | 'mit' | 'cern_ohl_p_2'
+export type CommunityPublishState =
+  | 'private_candidate'
+  | 'pending_public_review'
+  | 'published'
+  | 'withdrawn'
+export type CommunityBomItem = {
+  line_ref: string
+  part_id: string | null
+  mpn: string | null
+  qty: number
+  role: string
+  required: boolean
+  name_en: string
+  name_zh: string
+  manufacturer: string | null
+  notes: string | null
+}
+export type CommunityEvidenceStatus = {
+  verification_status: string
+  physical_test_performed: boolean
+  regional_supply_status: string
+  engineering_verified: boolean
+  procurement_verified: boolean
+}
+export type CommunityPublicSolution = {
+  slug: string
+  canonical_slug: string
+  title_en: string
+  title_zh: string
+  summary_en: string
+  summary_zh: string
+  default_country: string
+  allowed_countries: string[]
+  is_solderless: boolean
+  author_display_name: string
+  published_at: number | null
+  published_at_iso: string | null
+  revision: string
+  revision_label: string
+  license_policy: string | null
+  license_spdx: string | null
+  license_status: string | null
+  source_kind: string
+  sanitized: boolean
+  publish_receipt_id: string | null
+  evidence_status: CommunityEvidenceStatus
+  bom_items: CommunityBomItem[]
+  detail_path_en: string
+  detail_path_zh: string
+}
+export type CommunityCandidateProjectionPreview = {
+  projection_sha256?: string
+  title_en?: string
+  title_zh?: string
+  summary_en?: string
+  summary_zh?: string
+  default_country?: string
+  bom_items?: CommunityBomItem[]
+}
+export type CommunityCandidateSummary = {
+  solution_id: string
+  revision: string
+  slug: string
+  visibility: string
+  lifecycle_status: string
+  community_publish_state: CommunityPublishState
+  license_policy: string | null
+  license_status: string
+  commercial_use_allowed: boolean
+  verification_status: string
+  public_projection_eligible: boolean
+  author_display_name: string | null
+  published_at: number | null
+  publish_receipt_id: string | null
+  withdraw_receipt_id: string | null
+  regional_supply_status: string
+  projection_sha256: string
+  source_manifest_sha256: string
+  redactions_applied: string[]
+  sanitized_projection?: CommunityCandidateProjectionPreview | null
+  public_projection?: CommunityCandidateProjectionPreview | null
+  projection?: CommunityCandidateProjectionPreview | null
+}
+export type CommunityPublishReceipt = {
+  receipt_id: string
+  solution_id: string
+  target_revision: string
+  previous_revision: string | null
+  action: string
+  from_state: string
+  to_state: string
+  created_at: number
+}
+export type CommunitySearchResult =
+  | { ok: true; query: string; total: number; solutions: CommunityPublicSolution[] }
+  | { ok: false; error: 'unavailable' | 'rate_limited' | 'invalid_query' | 'not_found' }
+export type CommunityReuseResult =
+  | {
+      ok: true
+      detail: Detail
+      sourceSlug: string
+      sourceRevision: string
+      lineagePersisted?: boolean
+    }
+  | { ok: false; error: 'revision_changed'; requestedRevision: string; currentRevision: string }
+  | {
+      ok: false
+      error: 'sign_in_required' | 'missing_project_write_scope' | 'empty_bom' | 'not_found' | 'unavailable'
+    }
+export type CommunityPublishStatusResult =
+  | {
+      ok: true
+      candidates: CommunityCandidateSummary[]
+      receipts: CommunityPublishReceipt[]
+    }
+  | {
+      ok: false
+      error: 'sign_in_required' | 'web_auth_required' | 'unavailable'
+    }
+export type CommunityPublishRequestInput = {
+  projectId: string
+  solutionId: string
+  revision: string
+  reviewedProjectionSha256: string
+  licensePolicy: CommunityPublicLicensePolicy
+  authorDisplayName?: string
+  anonymous?: boolean
+  explicitPublicConsent: boolean
+  licenseAcknowledged: boolean
+  unverifiedNoticeAcknowledged: boolean
+  reason?: string
+}
+export type CommunityPublishRequestResult =
+  | {
+      ok: true
+      solutionId: string
+      revision: string
+      slug: string
+      communityPublishState: 'pending_public_review'
+      requestId: string
+      authorDisplayName: string
+      licenseSpdx: string
+    }
+  | {
+      ok: false
+      error:
+        | 'consent_required'
+        | 'license_not_eligible'
+        | 'invalid_author_name'
+        | 'projection_changed'
+        | 'already_published'
+        | 'archived'
+        | 'not_found'
+        | 'web_auth_required'
+        | 'sign_in_required'
+        | 'unavailable'
+    }
+export type CommunityUnpublishInput = {
+  projectId: string
+  solutionId: string
+  revision?: string
+  reason?: string
+}
+export type CommunityUnpublishResult =
+  | {
+      ok: true
+      solutionId: string
+      revision: string
+      communityPublishState: 'withdrawn'
+      receiptId: string | null
+    }
+  | {
+      ok: false
+      error:
+        | 'already_withdrawn'
+        | 'not_authorized'
+        | 'not_found'
+        | 'web_auth_required'
+        | 'sign_in_required'
+        | 'unavailable'
+    }
 export type Mutation = {
   id: string
   revision: number
@@ -286,6 +483,8 @@ export type Snapshot = {
     canLaunchAgent: boolean
     canSendTerminal: boolean
     canOpenEditor: boolean
+    communityCatalog?: boolean
+    communityPublish?: boolean
   }
   sync: Sync
   savedLocale?: Locale
@@ -421,6 +620,23 @@ export type Requests = {
   'workspace.link': [{ id: string; workspace: string | null }, Snapshot]
   'workspace.openLinked': [string, boolean]
   'sync.flushQueue': [undefined, Snapshot]
+  'community.search': [{ query?: string; slug?: string }, CommunitySearchResult]
+  'community.reuse': [
+    {
+      slug: string
+      revision: string
+      title: string
+      summary?: string
+      defaultCountry?: string
+      bomItems: CommunityBomItem[]
+      locale: Locale
+      requestKey: string
+    },
+    CommunityReuseResult,
+  ]
+  'community.publishStatus': [{ projectId: string; solutionId?: string }, CommunityPublishStatusResult]
+  'community.publishRequest': [CommunityPublishRequestInput, CommunityPublishRequestResult]
+  'community.unpublish': [CommunityUnpublishInput, CommunityUnpublishResult]
 }
 export type Contract = { [K in keyof Requests]: { input: Requests[K][0]; output: Requests[K][1] } }
 declare module 'orca' {
