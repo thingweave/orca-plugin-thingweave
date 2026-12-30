@@ -14,6 +14,13 @@ import {
   type Detail,
   type Draft,
   type Mutation,
+  type CommunityBomItem,
+  type CommunityCandidateProjectionPreview,
+  type CommunityCandidateSummary,
+  type CommunityPublicLicensePolicy,
+  type CommunityPublicSolution,
+  type CommunityPublishState,
+  type CommunityPublishStatusResult,
 } from '../shared/protocol.ts'
 import { currencyLabels, resolveLocale, translate, type Key } from '../shared/i18n.ts'
 import {
@@ -96,7 +103,16 @@ import {
   type GroupDialogCallbacks,
   type RelationDialogCallbacks,
 } from './system-workbench.ts'
-import { changeSummary, changesFor, checkedAnalysis, relationInput, versionOf, type WorkbenchDraft } from '../shared/workbench-service.ts'
+import {
+  changeSummary,
+  changesFor,
+  checkedAnalysis,
+  cloudWorkbenchOf,
+  reconcileDraftWithCloud,
+  relationInput,
+  versionOf,
+  type WorkbenchDraft,
+} from '../shared/workbench-service.ts'
 import { createEnvironmentalSamplerPayload } from '../shared/workbench-sample.ts'
 
 function panelLocale(snapshot?: Snapshot) {
@@ -334,8 +350,23 @@ const botRuns = new Map<string, BotRunState | null>()
 const botRunLists = new Map<string, BotRunState[]>()
 const botRecoveryPrompts = new Map<string, { prompt: string; intent: TaskIntent; degradedReason?: string }>()
 let confirmingProposal = false
+type SaveReceipt = {
+  revision: number
+  snapshotSeq: number | null
+  workbenchRevision?: number
+  savedAt: number
+}
+const saveReceipts = new Map<string, SaveReceipt>()
+const publishStatuses = new Map<string, CommunityPublishStatusResult>()
+let communityQuery = ''
+let communityLoading = false
+let communityLoaded = false
+let communityItems: CommunityPublicSolution[] = []
+let communityError: 'unavailable' | 'rate_limited' | 'invalid_query' | 'not_found' | null = null
+let communitySearchSeq = 0
+let communityReusingSlug = ''
 let state!: Snapshot,
-  tab: 'all' | 'linked' | 'quick' = 'quick',
+  tab: 'all' | 'linked' | 'quick' | 'community' = 'quick',
   active = '',
   query = '',
   searching = false,
@@ -364,6 +395,12 @@ function resetLoginFlow() {
 let manual = new Set<keyof Fields>()
 const signed = () => !!state.auth.session
 const writable = () => signed() && state.auth.canWrite
+const canBrowseCommunity = () => state?.capabilities?.communityCatalog === true
+const canPublishCommunity = (detail?: Detail) =>
+  signed() &&
+  (detail?.capabilities?.communityPublish === true ||
+    (detail?.capabilities?.communityPublish === undefined &&
+      state?.capabilities?.communityPublish === true))
 const current = () => editors.get(active)
 const linked = (p: Project) => state.workspaces.find((w) => w.id === p.workspace)
 const key = () => crypto.randomUUID()
@@ -1227,6 +1264,7 @@ function closeWorkbenchGroupModalState(projectId: string) {
   }
 }
 function go(next: typeof tab) {
+  if (next === 'community' && !canBrowseCommunity()) next = signed() ? 'all' : 'quick'
   openRun++
   collapseCleanBomEdit(current())
   leaveWorkbench(active)
@@ -1239,18 +1277,23 @@ function go(next: typeof tab) {
   tab = next
   query = ''
   searching = false
+  if (next === 'community' && !communityLoaded && !communityLoading) {
+    void loadCommunityCatalog(communityQuery)
+  }
   draw()
   root.scrollTop = 0
 }
 function toolbar() {
   const nav = group('nav')
-  for (const [id, k] of [
+  const items: (readonly ['all' | 'linked' | 'quick' | 'community', Key])[] = [
     ['all', 'nav.all'],
     ['linked', 'nav.hasWorkspace'],
     ['quick', 'nav.quickEstimate'],
-  ] as const) {
+  ]
+  if (canBrowseCommunity()) items.push(['community', 'nav.community'])
+  for (const [id, k] of items) {
     const b = button(t(k), () => go(id), tab === id ? 'selected' : '')
-    if (id !== 'quick' && signed())
+    if ((id === 'all' || id === 'linked') && signed())
       b.append(
         label(
           String(visibleProjects(state, id === 'linked', '').filter((p) => !p.deleted_at).length),
@@ -1261,7 +1304,7 @@ function toolbar() {
     nav.append(b)
   }
   const bar = group('toolbar', nav)
-  if (signed() && tab !== 'quick') {
+  if (signed() && (tab === 'all' || tab === 'linked')) {
     const input = el('input')
     input.placeholder = t('search.placeholder')
     input.id = 'search'
@@ -1799,6 +1842,756 @@ function calculator() {
   }
   return page
 }
+async function loadCommunityCatalog(q: string) {
+  const seq = ++communitySearchSeq
+  communityLoading = true
+  communityError = null
+  draw()
+  try {
+    const res = await rpc('community.search', { query: q.trim() })
+    if (seq !== communitySearchSeq) return
+    communityLoaded = true
+    if (!res.ok) {
+      communityItems = []
+      communityError = res.error
+    } else {
+      communityItems = res.solutions
+      communityError = null
+    }
+  } catch {
+    if (seq !== communitySearchSeq) return
+    communityLoaded = true
+    communityItems = []
+    communityError = 'unavailable'
+  } finally {
+    if (seq === communitySearchSeq) {
+      communityLoading = false
+      draw()
+    }
+  }
+}
+async function reuseCommunitySolution(item: CommunityPublicSolution) {
+  if (!signed()) {
+    await signIn()
+    return
+  }
+  if (!writable()) {
+    notice(t('community.reuseWriteScope'))
+    return
+  }
+  if (communityReusingSlug) return
+  communityReusingSlug = item.slug
+  draw()
+  try {
+    const title = (locale === 'zh' ? item.title_zh || item.title_en : item.title_en || item.title_zh).trim()
+    const summaryText = (
+      locale === 'zh' ? item.summary_zh || item.summary_en : item.summary_en || item.summary_zh
+    ).trim()
+    const res = await rpc('community.reuse', {
+      slug: item.slug,
+      revision: item.revision,
+      title,
+      summary: summaryText,
+      defaultCountry: item.default_country,
+      bomItems: item.bom_items,
+      locale,
+      requestKey: key(),
+    })
+    if (!res.ok) {
+      if (res.error === 'revision_changed') {
+        notice(
+          t('community.reuseRevisionChanged', {
+            requested: res.requestedRevision,
+            current: res.currentRevision,
+          }),
+        )
+      } else {
+        notice(
+          t(
+            res.error === 'missing_project_write_scope'
+              ? 'community.reuseWriteScope'
+              : res.error === 'empty_bom'
+                ? 'community.reuseEmptyBom'
+                : res.error === 'not_found' || res.error === 'unavailable'
+                  ? 'community.reuseUnavailable'
+                  : 'community.reuseFailed',
+          ),
+        )
+      }
+      return
+    }
+    await pull(true)
+    show(res.detail)
+    saveReceipts.set(res.detail.id, {
+      revision: res.detail.revision,
+      snapshotSeq: res.detail.seq,
+      workbenchRevision:
+        res.detail.workbench &&
+        typeof res.detail.workbench === 'object' &&
+        'workbench_revision' in res.detail.workbench &&
+        typeof (res.detail.workbench as { workbench_revision?: unknown }).workbench_revision === 'number'
+          ? (res.detail.workbench as { workbench_revision: number }).workbench_revision
+          : undefined,
+      savedAt: Date.now(),
+    })
+    const lineageUnpersisted =
+      res.lineagePersisted === false || res.detail.sourceLineage?.persistence === 'local_unpersisted'
+    notice(
+      t(lineageUnpersisted ? 'community.reuseSuccessUnpersisted' : 'community.reuseSuccess', {
+        slug: res.sourceSlug,
+        rev: res.sourceRevision,
+      }),
+    )
+  } finally {
+    communityReusingSlug = ''
+    draw()
+  }
+}
+function formatCommunityBomLine(b: CommunityBomItem) {
+  const partName = (locale === 'zh' ? b.name_zh || b.name_en : b.name_en || b.name_zh).trim() || b.role
+  const sku = b.mpn ? ` (${b.mpn})` : ''
+  const opt = b.required === false ? ` [${t('community.optionalTag')}]` : ''
+  const notes = b.notes?.trim() ? ` — ${b.notes.trim()}` : ''
+  return `${partName}${sku} ×${b.qty}${opt}${notes}`
+}
+function renderSourceLineageBadge(detail: Detail): HTMLElement | null {
+  const lineage = detail.sourceLineage
+  if (!lineage?.slug || !lineage?.revision) return null
+  const rev = lineage.revision_label || lineage.revision
+  const unpersisted = lineage.persistence === 'local_unpersisted'
+  const badge = label(
+    t(unpersisted ? 'community.sourceLineageUnpersisted' : 'community.sourceLineage', {
+      slug: lineage.slug,
+      rev,
+    }),
+    unpersisted ? 'sourceLineageBadge is-unpersisted' : 'sourceLineageBadge',
+  )
+  badge.dataset.sourceLineage = `${lineage.slug}@${lineage.revision}`
+  badge.dataset.sourceSlug = lineage.slug
+  badge.dataset.sourceRevision = lineage.revision
+  badge.dataset.lineagePersistence = unpersisted ? 'local_unpersisted' : 'cloud'
+  return badge
+}
+function workbenchExtensionsOf(
+  detail: Detail,
+  cloud?: { extensions?: Record<string, unknown> },
+): Record<string, unknown> | undefined {
+  const base = cloud?.extensions
+  if (!detail.sourceLineage) return base
+  if (base && typeof base === 'object' && 'community_source' in base) return base
+  const { slug, revision, revision_label, reused_at } = detail.sourceLineage
+  return {
+    ...(base ?? {}),
+    community_source: {
+      slug,
+      revision,
+      ...(revision_label ? { revision_label } : {}),
+      ...(reused_at ? { reused_at } : {}),
+    },
+  }
+}
+function communityView() {
+  const view = group(
+    'content communityView',
+    group(
+      'communityHead',
+      el('strong', 'communityTitle', t('community.title')),
+      el('p', 'muted communitySubtitle', t('community.subtitle')),
+    ),
+  )
+  const searchInput = el('input', 'communitySearchInput')
+  searchInput.type = 'search'
+  searchInput.value = communityQuery
+  searchInput.placeholder = t('community.searchPlaceholder')
+  searchInput.setAttribute('aria-label', t('community.searchPlaceholder'))
+  searchInput.oninput = () => {
+    communityQuery = searchInput.value
+  }
+  searchInput.onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault()
+      run(() => loadCommunityCatalog(communityQuery))
+    }
+  }
+  const searchBtn = button(
+    t('community.searchBtn'),
+    () => loadCommunityCatalog(communityQuery),
+    'filled communitySearchBtn',
+  )
+  searchBtn.disabled = communityLoading
+  view.append(group('communitySearchBar', searchInput, searchBtn))
+
+  if (communityLoading) {
+    view.append(label(t('community.loading'), 'muted communityStatus'))
+    return view
+  }
+  if (communityError) {
+    const errKey: Key =
+      communityError === 'rate_limited'
+        ? 'community.rateLimited'
+        : communityError === 'invalid_query'
+          ? 'community.invalidQuery'
+          : 'community.unavailable'
+    const errActions = group(
+      'line',
+      button(t('community.retryBtn'), () => loadCommunityCatalog(communityQuery), 'outline'),
+    )
+    if (canBrowseCommunity()) {
+      errActions.append(
+        button(
+          t('community.openWebHandoff'),
+          () => {
+            if (canBrowseCommunity()) external(profile.origin + '/solutions?lang=' + locale)
+          },
+          'outline',
+        ),
+      )
+    }
+    view.append(group('communityDegraded', el('p', 'warn', t(errKey)), errActions))
+    return view
+  }
+  if (!communityItems.length) {
+    view.append(
+      group(
+        'empty',
+        label(t('community.empty')),
+        button(t('community.retryBtn'), () => loadCommunityCatalog(communityQuery), 'outline'),
+      ),
+    )
+    return view
+  }
+  const listBox = group('communityList')
+  for (const item of communityItems) {
+    const revLabel = item.revision_label || item.revision
+    const verified = Boolean(item.evidence_status?.physical_test_performed)
+    const itemTitle = (locale === 'zh' ? item.title_zh || item.title_en : item.title_en || item.title_zh).trim()
+    const itemSummary = (
+      locale === 'zh' ? item.summary_zh || item.summary_en : item.summary_en || item.summary_zh
+    ).trim()
+    const card = group(
+      'communityCard',
+      group(
+        'communityCardHead',
+        el('strong', 'communityCardTitle', itemTitle),
+        label(t(verified ? 'community.verifiedBench' : 'community.pendingBench'), verified ? 'badge success' : 'badge'),
+      ),
+      el('p', 'muted communityCardSummary', itemSummary),
+      group(
+        'communityMeta',
+        label(`${t('community.sourceId')}: ${item.slug}`, 'communityMetaChip'),
+        label(`${t('community.version')}: ${revLabel}`, 'communityMetaChip'),
+        label(`${t('community.author')}: ${item.author_display_name}`, 'communityMetaChip'),
+        label(`${t('community.license')}: ${item.license_spdx || item.license_policy || '—'}`, 'communityMetaChip'),
+        label(t('community.partsCount', { n: item.bom_items.length }), 'communityMetaChip'),
+      ),
+    )
+    card.dataset.slug = item.slug
+    card.dataset.revision = item.revision
+
+    if (item.bom_items.length) {
+      const bomDetails = el('details', 'communityBom')
+      bomDetails.append(el('summary', '', t('community.bomPreview', { n: item.bom_items.length })))
+      const ul = el('ul', 'communityBomList')
+      for (const b of item.bom_items) {
+        const li = el('li', '', formatCommunityBomLine(b))
+        if (b.required === false) li.dataset.bomRequired = 'false'
+        ul.append(li)
+      }
+      bomDetails.append(ul)
+      card.append(bomDetails)
+    }
+
+    const actionsRow = group('communityCardActions')
+    if (!signed()) {
+      actionsRow.append(
+        label(t('community.reuseSignInHint'), 'muted'),
+        button(t('topbar.signIn'), signIn, 'filled'),
+      )
+    } else {
+      const reusing = communityReusingSlug === item.slug
+      const reuseBtn = button(
+        t(reusing ? 'community.reusingBtn' : 'community.reuseBtn'),
+        () => reuseCommunitySolution(item),
+        'filled communityReuseBtn',
+      )
+      reuseBtn.dataset.action = 'reuse-community'
+      reuseBtn.dataset.slug = item.slug
+      reuseBtn.disabled = Boolean(communityReusingSlug)
+      actionsRow.append(reuseBtn)
+    }
+    card.append(actionsRow)
+    listBox.append(card)
+  }
+  view.append(listBox)
+  return view
+}
+function publishStateLabel(s: CommunityPublishState | 'checking' | 'unknown'): Key {
+  if (s === 'checking') return 'publish.stateChecking'
+  if (s === 'unknown') return 'publish.stateUnknown'
+  if (s === 'pending_public_review') return 'publish.statePending'
+  if (s === 'published') return 'publish.statePublished'
+  if (s === 'withdrawn') return 'publish.stateWithdrawn'
+  return 'publish.statePrivate'
+}
+function openPublishDrawer(detail: Detail) {
+  const modal = popup(t('publish.drawerTitle'))
+  modal.classList.add('publishDialog')
+  modal.dataset.publishDialog = 'true'
+  const body = group('publishBody')
+  modal.append(body)
+
+  let status: CommunityPublishStatusResult | null = publishStatuses.get(detail.id) ?? null
+  let loading = true
+  let submitting = false
+  let withdrawingRev: string | null = null
+  let feedback: { tone: 'success' | 'warn'; text: string } | null = null
+  let licensePolicy: CommunityPublicLicensePolicy = 'cc_by_4_0'
+  let attributionMode: 'anonymous' | 'named' = 'anonymous'
+  let authorDisplayName = ''
+  let consentPublic = false
+  let consentLicense = false
+  let consentUnverified = false
+  let consentedIdentity: string | null = null
+  let statusSeq = 0
+
+  const webDrawerUrl = () => account('&tab=work&project=' + encodeURIComponent(detail.id))
+  const activeCandidate = () => (status && status.ok ? status.candidates[0] : undefined)
+  const candidateIdentity = (cand: CommunityCandidateSummary | undefined) => {
+    const sha = cand?.projection_sha256?.trim() ?? ''
+    return cand && sha ? `${cand.solution_id}@${cand.revision}#${sha}` : null
+  }
+  const authoritativeProjection = (
+    cand: CommunityCandidateSummary | undefined,
+  ): CommunityCandidateProjectionPreview | null => {
+    if (!cand || !cand.projection_sha256?.trim()) return null
+    const proj = cand.sanitized_projection ?? cand.public_projection ?? cand.projection ?? null
+    if (!proj || typeof proj !== 'object') return null
+    if (proj.projection_sha256 && proj.projection_sha256 !== cand.projection_sha256) return null
+    const hasTitle = Boolean((proj.title_zh || proj.title_en || '').trim())
+    const hasSummary = Boolean((proj.summary_zh || proj.summary_en || '').trim())
+    const hasBom = Array.isArray(proj.bom_items) && proj.bom_items.length > 0
+    if (!hasTitle && !hasSummary && !hasBom) return null
+    return proj
+  }
+  const isCandidateSubmittable = (cand: CommunityCandidateSummary | undefined) =>
+    Boolean(
+      cand &&
+        cand.public_projection_eligible &&
+        cand.community_publish_state !== 'pending_public_review' &&
+        cand.community_publish_state !== 'published' &&
+        authoritativeProjection(cand),
+    )
+  function clearConsents() {
+    consentPublic = false
+    consentLicense = false
+    consentUnverified = false
+    consentedIdentity = null
+  }
+
+  async function refreshStatus() {
+    const seq = ++statusSeq
+    const prevIdentity = candidateIdentity(activeCandidate())
+    loading = true
+    renderDrawer()
+    try {
+      const res = await rpc('community.publishStatus', { projectId: detail.id })
+      if (seq !== statusSeq) return
+      status = res
+      publishStatuses.set(detail.id, res)
+      const nextIdentity = candidateIdentity(activeCandidate())
+      if (!res.ok || !nextIdentity || nextIdentity !== prevIdentity) {
+        clearConsents()
+      }
+    } catch {
+      if (seq !== statusSeq) return
+      status = { ok: false, error: 'unavailable' }
+      clearConsents()
+    } finally {
+      if (seq === statusSeq) {
+        loading = false
+        renderDrawer()
+      }
+    }
+  }
+
+  async function handleSubmit() {
+    const cand = activeCandidate()
+    const identity = candidateIdentity(cand)
+    if (!cand || !isCandidateSubmittable(cand) || submitting) return
+    if (!identity || consentedIdentity !== identity || !consentPublic || !consentLicense || !consentUnverified) {
+      clearConsents()
+      feedback = { tone: 'warn', text: t('publish.errConsent') }
+      renderDrawer()
+      return
+    }
+    if (attributionMode === 'named' && !authorDisplayName.trim()) {
+      feedback = { tone: 'warn', text: t('publish.errAuthor') }
+      renderDrawer()
+      return
+    }
+    submitting = true
+    feedback = null
+    renderDrawer()
+    try {
+      const res = await rpc('community.publishRequest', {
+        projectId: detail.id,
+        solutionId: cand.solution_id,
+        revision: cand.revision,
+        reviewedProjectionSha256: cand.projection_sha256,
+        licensePolicy,
+        explicitPublicConsent: true,
+        licenseAcknowledged: true,
+        unverifiedNoticeAcknowledged: true,
+        ...(attributionMode === 'anonymous'
+          ? { anonymous: true }
+          : { authorDisplayName: authorDisplayName.trim() }),
+      })
+      if (!res.ok) {
+        if (res.error === 'projection_changed') {
+          clearConsents()
+          feedback = { tone: 'warn', text: t('publish.errProjection') }
+          await refreshStatus()
+          return
+        }
+        const keyMap: Record<string, Key> = {
+          consent_required: 'publish.errConsent',
+          license_not_eligible: 'publish.errLicense',
+          invalid_author_name: 'publish.errAuthor',
+          projection_changed: 'publish.errProjection',
+        }
+        feedback = { tone: 'warn', text: t(keyMap[res.error] ?? 'publish.errGeneric') }
+      } else {
+        clearConsents()
+        feedback = { tone: 'success', text: t('publish.submittedMsg') }
+        await refreshStatus()
+        return
+      }
+    } catch {
+      feedback = { tone: 'warn', text: t('publish.errGeneric') }
+    } finally {
+      submitting = false
+      renderDrawer()
+    }
+  }
+
+  async function handleWithdraw(solutionId: string, revision: string) {
+    if (withdrawingRev !== null) return
+    withdrawingRev = revision
+    feedback = null
+    renderDrawer()
+    try {
+      const res = await rpc('community.unpublish', {
+        projectId: detail.id,
+        solutionId,
+        revision,
+      })
+      if (!res.ok) {
+        feedback = { tone: 'warn', text: t('publish.errGeneric') }
+      } else {
+        feedback = { tone: 'success', text: t('publish.withdrawnMsg') }
+        await refreshStatus()
+        return
+      }
+    } catch {
+      feedback = { tone: 'warn', text: t('publish.errGeneric') }
+    } finally {
+      withdrawingRev = null
+      renderDrawer()
+    }
+  }
+
+  function consentCheckbox(
+    checked: boolean,
+    onChange: (next: boolean) => void,
+    textKey: Key,
+    tag: string,
+  ) {
+    const wrap = el('label', 'publishConsentItem')
+    const box = el('input')
+    box.type = 'checkbox'
+    box.checked = checked
+    box.dataset.consent = tag
+    box.onchange = () => {
+      onChange(box.checked)
+      if (consentPublic || consentLicense || consentUnverified) {
+        consentedIdentity = candidateIdentity(activeCandidate())
+      } else {
+        consentedIdentity = null
+      }
+      renderDrawer()
+    }
+    wrap.append(box, el('span', '', t(textKey)))
+    return wrap
+  }
+
+  function renderDrawer() {
+    body.replaceChildren()
+    const cand = activeCandidate()
+    const proj = authoritativeProjection(cand)
+    const identity = candidateIdentity(cand)
+    const candidates = status && status.ok ? status.candidates : []
+    const displayState: CommunityPublishState | 'checking' | 'unknown' = loading
+      ? 'checking'
+      : !status || !status.ok
+        ? 'unknown'
+        : cand
+          ? cand.community_publish_state
+          : 'private_candidate'
+    const canSubmit = Boolean(status && status.ok && isCandidateSubmittable(cand))
+    const hasValidConsent = Boolean(
+      identity && consentedIdentity === identity && consentPublic && consentLicense && consentUnverified,
+    )
+    const pill = label(t(publishStateLabel(displayState)), `publishVisPill is-${displayState}`)
+    pill.dataset.publishState = displayState
+    const refreshBtn = button(t('community.retryBtn'), refreshStatus, 'outline')
+    refreshBtn.disabled = loading || submitting
+    body.append(
+      group('publishStatusRow', pill, refreshBtn),
+      el('p', 'muted publishIntro', t('publish.intro')),
+    )
+    if (feedback) {
+      body.append(el('p', `publishFeedback ${feedback.tone}`, feedback.text))
+    }
+
+    const localPartsCount =
+      detail.check?.lines.length ??
+      detail.fields.materials
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean).length
+    const partsCountText = proj
+      ? Array.isArray(proj.bom_items)
+        ? t('community.partsCount', { n: proj.bom_items.length })
+        : '—'
+      : cand
+        ? '—'
+        : t('community.partsCount', { n: localPartsCount })
+    const regionText = proj
+      ? countryName(proj.default_country || '') || '—'
+      : cand
+        ? '—'
+        : countryName(detail.fields.country) || '—'
+    const verified = Boolean(cand && cand.verification_status === 'bench_verified')
+    body.append(
+      el('strong', '', t('publish.metaSection')),
+      group(
+        'publishMetaGrid',
+        group(
+          'publishMetaCell',
+          label(t('publish.metaVersion')),
+          el('strong', '', cand ? cand.revision : `v${detail.revision}`),
+        ),
+        group(
+          'publishMetaCell',
+          label(t('publish.metaRegion')),
+          el('strong', '', regionText),
+        ),
+        group(
+          'publishMetaCell',
+          label(t('publish.metaParts')),
+          el('strong', '', partsCountText),
+        ),
+        group(
+          'publishMetaCell',
+          label(t('publish.metaEvidence')),
+          el('strong', '', t(verified ? 'community.verifiedBench' : 'community.pendingBench')),
+        ),
+      ),
+    )
+
+    if (!loading && status && !status.ok) {
+      if (status.error === 'web_auth_required') {
+        body.append(
+          group(
+            'communityDegraded',
+            el('p', 'warn', t('publish.webAuthHint')),
+            button(t('publish.openWebDrawer'), webDrawerUrl, 'outline'),
+          ),
+        )
+      } else {
+        const unavailNotice = el('p', 'warn', t('publish.unavailableHint'))
+        unavailNotice.dataset.publishUnavailable = 'true'
+        body.append(group('communityDegraded', unavailNotice))
+      }
+      return
+    } else if (!loading && !cand) {
+      body.append(
+        group(
+          'communityDegraded',
+          el('p', 'muted', t('publish.noCandidateHint')),
+          button(t('publish.openWebDrawer'), webDrawerUrl, 'outline'),
+        ),
+      )
+    }
+
+    const previewBox = group('publishPreviewBox', el('strong', '', t('publish.previewSection')))
+    if (proj) {
+      const projTitle = (locale === 'zh' ? proj.title_zh || proj.title_en : proj.title_en || proj.title_zh)?.trim()
+      const projSummary = (
+        locale === 'zh' ? proj.summary_zh || proj.summary_en : proj.summary_en || proj.summary_zh
+      )?.trim()
+      if (projTitle) {
+        const titleEl = el('strong', 'publishPreviewTitle', projTitle)
+        titleEl.dataset.projectionTitle = 'true'
+        previewBox.append(titleEl)
+      }
+      if (projSummary) {
+        const sumEl = el('p', 'muted publishIntro', projSummary)
+        sumEl.dataset.projectionSummary = 'true'
+        previewBox.append(sumEl)
+      }
+      if (Array.isArray(proj.bom_items) && proj.bom_items.length) {
+        const ul = el('ul', 'communityBomList')
+        for (const b of proj.bom_items) {
+          const li = el('li', '', formatCommunityBomLine(b))
+          if (b.required === false) li.dataset.bomRequired = 'false'
+          ul.append(li)
+        }
+        previewBox.append(ul)
+      }
+      if (cand?.redactions_applied?.length) {
+        previewBox.append(
+          el(
+            'p',
+            'muted publishPrivacyNote',
+            t('publish.redactionsApplied', { fields: cand.redactions_applied.join(', ') }),
+          ),
+        )
+      }
+      previewBox.append(el('p', 'muted publishPrivacyNote', t('publish.privacyNote')))
+    } else if (!loading && cand) {
+      const unavail = el('p', 'warn', t('publish.projectionUnavailable'))
+      unavail.dataset.projectionUnavailable = 'true'
+      const handoffBtn = button(t('publish.openWebDrawer'), webDrawerUrl, 'outline')
+      handoffBtn.dataset.action = 'publish-web-handoff'
+      previewBox.append(unavail, handoffBtn)
+    } else {
+      previewBox.append(el('p', 'muted publishPrivacyNote', t('publish.privacyNote')))
+    }
+    if (cand) {
+      const tech = el('details', 'publishTechDetails')
+      tech.append(
+        el('summary', '', t('publish.techDetails')),
+        el(
+          'pre',
+          '',
+          `solution_id: ${cand.solution_id}@${cand.revision}\nprojection_sha256: ${cand.projection_sha256}`,
+        ),
+      )
+      previewBox.append(tech)
+    }
+    body.append(previewBox)
+
+    const licenseSelect = select(
+      [
+        ['cc_by_4_0', 'CC-BY-4.0 (Creative Commons Attribution 4.0)'],
+        ['mit', 'MIT (MIT License)'],
+        ['cern_ohl_p_2', 'CERN-OHL-P-2.0 (CERN Open Hardware Permissive v2)'],
+      ],
+      licensePolicy,
+      'publish.licenseLabel',
+      (v) => {
+        licensePolicy = v as CommunityPublicLicensePolicy
+      },
+    )
+    licenseSelect.dataset.publishLicense = 'true'
+    body.append(
+      field('publish.licenseLabel', licenseSelect),
+      el('p', 'muted publishLicenseHint', t('publish.licenseHint')),
+    )
+
+    const attrSelect = select(
+      [
+        ['anonymous', t('publish.attrAnonymous')],
+        ['named', t('publish.attrNamed')],
+      ],
+      attributionMode,
+      'publish.attributionLabel',
+      (v) => {
+        attributionMode = v as 'anonymous' | 'named'
+        renderDrawer()
+      },
+    )
+    body.append(field('publish.attributionLabel', attrSelect))
+    if (attributionMode === 'named') {
+      const authorInput = el('input', 'wide')
+      authorInput.value = authorDisplayName
+      authorInput.maxLength = 80
+      authorInput.placeholder = t('publish.attrPlaceholder')
+      authorInput.setAttribute('aria-label', t('publish.attrPlaceholder'))
+      authorInput.oninput = () => {
+        authorDisplayName = authorInput.value
+        const submitEl = body.querySelector<HTMLButtonElement>('[data-action="submit-publish"]')
+        if (submitEl) {
+          submitEl.disabled =
+            loading ||
+            submitting ||
+            !canSubmit ||
+            !hasValidConsent ||
+            !authorDisplayName.trim()
+        }
+      }
+      body.append(authorInput)
+    }
+
+    body.append(
+      el('strong', '', t('publish.consentSection')),
+      group(
+        'publishConsentList',
+        consentCheckbox(consentPublic, (v) => (consentPublic = v), 'publish.consentPublic', 'public'),
+        consentCheckbox(consentLicense, (v) => (consentLicense = v), 'publish.consentLicense', 'license'),
+        consentCheckbox(
+          consentUnverified,
+          (v) => (consentUnverified = v),
+          'publish.consentUnverified',
+          'unverified',
+        ),
+      ),
+    )
+
+    const submitBtn = button(
+      t(submitting ? 'publish.submittingBtn' : 'publish.submitBtn'),
+      handleSubmit,
+      'filled publishSubmitBtn',
+    )
+    submitBtn.dataset.action = 'submit-publish'
+    submitBtn.disabled =
+      loading ||
+      submitting ||
+      !canSubmit ||
+      !hasValidConsent ||
+      (attributionMode === 'named' && !authorDisplayName.trim())
+    body.append(submitBtn)
+
+    if (candidates.length) {
+      const revBox = group('publishRevisions', el('strong', '', t('publish.revisionsTitle')))
+      for (const c of candidates) {
+        const row = group(
+          'publishRevisionRow',
+          label(
+            `${c.revision} · ${t(publishStateLabel(c.community_publish_state))}${c.license_policy ? ' · ' + c.license_policy : ''}`,
+            '',
+          ),
+        )
+        if (c.community_publish_state === 'pending_public_review' || c.community_publish_state === 'published') {
+          const wBtn = button(
+            t(withdrawingRev === c.revision ? 'publish.withdrawingBtn' : 'publish.withdrawBtn'),
+            () => handleWithdraw(c.solution_id, c.revision),
+            'outline',
+          )
+          wBtn.dataset.action = 'withdraw-publish'
+          wBtn.dataset.revision = c.revision
+          wBtn.disabled = withdrawingRev !== null || submitting
+          row.append(wBtn)
+        }
+        revBox.append(row)
+      }
+      body.append(revBox)
+    }
+  }
+
+  void refreshStatus()
+}
 function newProject() {
   const body = group(
     'content',
@@ -1944,6 +2737,11 @@ async function save(d: Editor, recalculate = false, captured?: Mutation) {
       if (JSON.stringify(payload.patch[k]) === JSON.stringify(d.fields[k])) d.dirtyFields.delete(k)
     merge(d, cloud, payload)
     if (d.conflict) return false
+    saveReceipts.set(d.base.id, {
+      revision: cloud.revision,
+      snapshotSeq: cloud.seq,
+      savedAt: Date.now(),
+    })
     if (bom && !d.dirtyFields.has('materials')) d.editing = false
     return true
   }
@@ -1993,9 +2791,16 @@ async function conflict(id: string) {
 function workbench(d: Editor) {
   const fields = d.fields,
     detail = d.base
+  const lineageBadge = renderSourceLineageBadge(detail)
   const box = group(
     'content',
-    group('block', textField(fields, 'title', d), textField(fields, 'purpose', d), conditions(fields, d)),
+    group(
+      'block',
+      textField(fields, 'title', d),
+      ...(lineageBadge ? [lineageBadge] : []),
+      textField(fields, 'purpose', d),
+      conditions(fields, d),
+    ),
   )
   const bom = group('block bom')
   const heading = group(
@@ -2037,7 +2842,28 @@ function workbench(d: Editor) {
   send.disabled = d.saving || d.dirtyFields.size > 0
   const botRun = botRuns.get(detail.id) ?? null
   const projectRuns = botRunLists.get(detail.id) ?? (botRun ? [botRun] : [])
-  bom.append(heading, group('localTools', send, sync))
+  const tools = group('localTools', send, sync)
+  if (canPublishCommunity(detail)) {
+    const pubBtn = button(
+      t('publish.triggerBtn'),
+      () => {
+        if (canPublishCommunity(detail)) openPublishDrawer(detail)
+      },
+      'outline publishTriggerBtn',
+    )
+    pubBtn.dataset.action = 'open-publish'
+    tools.append(pubBtn)
+  }
+  bom.append(heading, tools)
+  const receipt = saveReceipts.get(detail.id)
+  if (receipt && !d.dirtyFields.size && !d.saving) {
+    const pill = label(
+      t('wb.savedProjectReceipt', { rev: receipt.revision, seq: receipt.snapshotSeq ?? 0 }),
+      'swSaveReceipt classicSaveReceipt',
+    )
+    pill.dataset.saveReceipt = 'true'
+    bom.append(pill)
+  }
   if (projectRuns.some((r) => r.status === 'pending' || r.status === 'running' || r.status === 'pending_confirm')) {
     const fallbackRun = projectRuns.find(
       (r) =>
@@ -2486,6 +3312,8 @@ function apply(next: Snapshot, render = true) {
     botRuns.clear()
     botRunLists.clear()
     botRecoveryPrompts.clear()
+    saveReceipts.clear()
+    publishStatuses.clear()
     toast?.remove()
     suggestedId = updatedId = ''
     active = ''
@@ -2499,6 +3327,7 @@ function apply(next: Snapshot, render = true) {
   }
   const focusChanged = state && next.focusedWorkspaceId !== state.focusedWorkspaceId
   state = next
+  if (tab === 'community' && !canBrowseCommunity()) tab = signed() ? 'all' : 'quick'
   if (active && !next.projects.some((p) => p.id === active && !p.deleted_at)) {
     clearTimeout(current()?.timer)
     leaveWorkbench(active)
@@ -2507,6 +3336,8 @@ function apply(next: Snapshot, render = true) {
     drafts.delete(active)
     contexts.delete(active)
     askSequences.delete(active)
+    saveReceipts.delete(active)
+    publishStatuses.delete(active)
     destroyRelationDialog()
     destroyGroupDialog()
     active = ''
@@ -2658,6 +3489,7 @@ async function saveCloud(editor: Editor, draft: WorkbenchDraft) {
   const currentDraft = () => drafts.get(id) === draft && editors.get(id) === editor
   if (draft.saving || draft.error === 'conflict' || !currentDraft()) return
   draft.saving = true
+  delete draft.error
   draw()
   try {
     const result = await rpc('workbench.save', draft.input)
@@ -2681,8 +3513,36 @@ async function saveCloud(editor: Editor, draft: WorkbenchDraft) {
         view.revision === result.revision &&
         view.workbenchRevision === draft.input.workbenchRevision
       ) {
-        editor.base = { ...editor.base, workbench: result.workbench }
+        const confirmedCloudLineage = Boolean(
+          editor.base.sourceLineage &&
+            result.workbench &&
+            typeof result.workbench === 'object' &&
+            'extensions' in result.workbench &&
+            result.workbench.extensions &&
+            typeof result.workbench.extensions === 'object' &&
+            'community_source' in result.workbench.extensions,
+        )
+        editor.base = {
+          ...editor.base,
+          workbench: result.workbench,
+          ...(confirmedCloudLineage && editor.base.sourceLineage
+            ? { sourceLineage: { ...editor.base.sourceLineage, persistence: 'cloud' } }
+            : {}),
+        }
       }
+      const savedWbRev =
+        result.workbench &&
+        typeof result.workbench === 'object' &&
+        'workbench_revision' in result.workbench &&
+        typeof (result.workbench as { workbench_revision?: unknown }).workbench_revision === 'number'
+          ? (result.workbench as { workbench_revision: number }).workbench_revision
+          : (draft.input.workbenchRevision ?? 0) + 1
+      saveReceipts.set(id, {
+        revision: result.revision,
+        snapshotSeq: result.snapshot_seq,
+        workbenchRevision: savedWbRev,
+        savedAt: Date.now(),
+      })
     }
   } catch {
     if (!draft.error) draft.error = 'unavailable'
@@ -2716,19 +3576,121 @@ function renderSave(
       el('pre', 'swImportRawJson', JSON.stringify(draft.input.changes, null, 2)),
       el('pre', 'swImportRawJson', JSON.stringify(editor.base.workbench, null, 2)),
     )
+    const cloudVersionInfo = versionOf(editor.base)
+    const reconcile = reconcileDraftWithCloud(draft, cloudWorkbenchOf(editor.base))
+    const hasOverlap = reconcile.kind === 'overlap'
+    const conflictSummary = el(
+      'p',
+      hasOverlap ? 'warn swConflictSummary' : 'muted swConflictSummary',
+      t(hasOverlap ? 'wb.conflictOverlapSummary' : 'wb.conflictVersionSummary', {
+        localRev: draft.input.workbenchRevision ?? 0,
+        cloudRev: cloudVersionInfo.workbenchRevision ?? 0,
+      }),
+    )
+    conflictSummary.dataset.conflictKind = hasOverlap ? 'overlap' : 'disjoint'
+    const rebaseRetryBtn = button(
+      t('wb.rebaseAndRetry'),
+      async () => {
+        const id = editor.base.id
+        const latest = await rpc('project.get', { id, locale })
+        merge(editor, latest)
+        const latestCloud = cloudWorkbenchOf(editor.base)
+        const freshReconcile = reconcileDraftWithCloud(draft, latestCloud)
+        if (freshReconcile.kind === 'overlap') {
+          draft.overlaps = freshReconcile.overlaps
+          draft.error = 'conflict'
+          draw()
+          return
+        }
+        if (!freshReconcile.changes.length) {
+          drafts.delete(id)
+          const local = workbenchStates.get(id)
+          if (local) local.cloudVersion = JSON.stringify(versionOf(editor.base))
+          draw()
+          return
+        }
+        const latestVersion = versionOf(editor.base)
+        const rebasedDraft: WorkbenchDraft = {
+          base: latestCloud,
+          view: draft.view,
+          retained: true,
+          input: {
+            ...draft.input,
+            ...latestVersion,
+            changes: freshReconcile.changes,
+            extensions: workbenchExtensionsOf(editor.base, latestCloud),
+            requestKey: key(),
+          },
+        }
+        drafts.set(id, rebasedDraft)
+        const local = workbenchStates.get(id)
+        if (local) local.cloudVersion = JSON.stringify(latestVersion)
+        await saveCloud(editor, rebasedDraft)
+      },
+      'swPrimaryBtn',
+    )
+    rebaseRetryBtn.dataset.action = 'rebase-retry-save'
+    const forceOverwriteBtn = button(
+      t('wb.overwriteCloudWithDraft'),
+      async () => {
+        const id = editor.base.id
+        const reviewedVersion = versionOf(editor.base)
+        const latest = await rpc('project.get', { id, locale })
+        merge(editor, latest)
+        const latestCloud = cloudWorkbenchOf(editor.base)
+        const latestVersion = versionOf(editor.base)
+        if (
+          latestVersion.workbenchRevision !== reviewedVersion.workbenchRevision ||
+          latestVersion.revision !== reviewedVersion.revision ||
+          latestVersion.snapshotSeq !== reviewedVersion.snapshotSeq
+        ) {
+          const freshReconcile = reconcileDraftWithCloud(draft, latestCloud)
+          draft.overlaps = freshReconcile.kind === 'overlap' ? freshReconcile.overlaps : undefined
+          draft.error = 'conflict'
+          draw()
+          return
+        }
+        const forcedChanges = draft.input.changes.map((ch) => {
+          if (ch.op !== 'order_groups' || !latestCloud) return ch
+          const cloudOnly = latestCloud.group_order.filter((gid) => !ch.group_order.includes(gid))
+          return cloudOnly.length ? { ...ch, group_order: [...ch.group_order, ...cloudOnly] } : ch
+        })
+        const forcedDraft: WorkbenchDraft = {
+          base: latestCloud,
+          view: draft.view,
+          retained: true,
+          input: {
+            ...draft.input,
+            ...latestVersion,
+            changes: forcedChanges,
+            extensions: workbenchExtensionsOf(editor.base, latestCloud),
+            requestKey: key(),
+          },
+        }
+        drafts.set(id, forcedDraft)
+        const local = workbenchStates.get(id)
+        if (local) local.cloudVersion = JSON.stringify(latestVersion)
+        await saveCloud(editor, forcedDraft)
+      },
+      'swSecondaryBtn',
+    )
+    forceOverwriteBtn.dataset.action = 'force-overwrite-save'
+    const discardBtn = button(
+      translate(locale, 'wb.discardDraftAndUseCloudCopy'),
+      () => {
+        drafts.delete(editor.base.id)
+        workbenchStates.delete(editor.base.id)
+        draw()
+      },
+      hasOverlap ? 'swPrimaryBtn' : 'swSecondaryBtn',
+    )
+    discardBtn.dataset.action = 'discard-conflict-draft'
     compare.append(
       el('summary', '', t('wb.conflict')),
+      conflictSummary,
       table,
       raw,
-      button(
-        translate(locale, 'wb.discardDraftAndUseCloudCopy'),
-        () => {
-          drafts.delete(editor.base.id)
-          workbenchStates.delete(editor.base.id)
-          draw()
-        },
-        'swSecondaryBtn',
-      ),
+      group('swConflictActions', hasOverlap ? discardBtn : rebaseRetryBtn, hasOverlap ? forceOverwriteBtn : discardBtn),
     )
     bar.after(compare)
   } else {
@@ -2741,8 +3703,21 @@ function renderSave(
     save.dataset.action = 'save-workbench'
     save.disabled = draft.saving || !canSave
     bar.append(save)
+    if (draft.retained && !draft.saving) {
+      const discard = button(
+        translate(locale, 'wb.discardDraftAndUseCloudCopy'),
+        () => {
+          drafts.delete(editor.base.id)
+          workbenchStates.delete(editor.base.id)
+          draw()
+        },
+        'swSecondaryBtn',
+      )
+      discard.dataset.action = 'discard-conflict-draft'
+      bar.append(discard)
+    }
   }
-  if (draft.saving || draft.error === 'conflict') {
+  if (draft.saving || draft.error === 'conflict' || draft.retained) {
     view.querySelectorAll<HTMLElement>('.swGrid, .swImportGrid').forEach((grid) => {
       grid.inert = true
     })
@@ -2793,18 +3768,25 @@ function draw() {
     wbState.cloudVersion = cloudVersion
     workbenchStates.set(detail.id, wbState)
     const canSave = Boolean(detail.capabilities?.save && baseWbData.cloud && writable())
-    if (canSave && !draft?.saving && draft?.error !== 'conflict') {
+    if (canSave && !draft?.saving && draft?.error !== 'conflict' && !draft?.retained) {
       const changes = changesFor(baseWbData, wbData, wbState)
       if (!changes.length) {
         drafts.delete(id)
         draft = undefined
       } else if (JSON.stringify(changes) !== JSON.stringify(draft?.input.changes)) {
         draft = {
+          base: draft?.base ?? baseWbData.cloud,
           view: wbData,
-          input: { ...version, changes, requestKey: key(), extensions: baseWbData.cloud?.extensions },
+          input: {
+            ...version,
+            changes,
+            requestKey: key(),
+            extensions: workbenchExtensionsOf(detail, baseWbData.cloud),
+          },
         }
         drafts.set(id, draft)
       } else if (draft) {
+        if (!draft.base && baseWbData.cloud) draft.base = baseWbData.cloud
         draft.view = wbData
       }
     }
@@ -3149,9 +4131,61 @@ function draw() {
       },
     })
     const bar = wbView.querySelector('.swTopBar')!
+    const swLineage = !sampling && !fixture ? renderSourceLineageBadge(real) : null
+    if (swLineage) bar.append(swLineage)
     bar.append(languageSwitch())
     if (signed()) bar.append(button(translate(locale, 'wb.account'), menu, 'swAccount swLinkAction'))
-    if (!canSave) bar.append(label(t('wb.session'), 'swSession'))
+    if (!sampling && !fixture && canPublishCommunity(real)) {
+      const pubBtn = button(
+        t('publish.triggerBtn'),
+        () => {
+          if (canPublishCommunity(real)) openPublishDrawer(real)
+        },
+        'swSecondaryBtn swPublishBtn',
+      )
+      pubBtn.dataset.action = 'open-publish'
+      bar.append(pubBtn)
+    }
+    if (!canSave) {
+      if (sampling || fixture) {
+        bar.append(label(t('wb.session'), 'swSession'))
+      } else if (!signed()) {
+        bar.append(
+          group(
+            'swDegradedSave',
+            label(t('wb.degradedSignIn'), 'swSession warn'),
+            button(t('topbar.signIn'), signIn, 'swSecondaryBtn swRecoverSaveBtn'),
+          ),
+        )
+      } else if (!writable()) {
+        bar.append(
+          group(
+            'swDegradedSave',
+            label(t('wb.degradedReadOnly'), 'swSession warn'),
+            button(t('sync.readOnly'), signIn, 'swSecondaryBtn swRecoverSaveBtn'),
+          ),
+        )
+      } else {
+        bar.append(
+          group(
+            'swDegradedSave',
+            label(t('wb.degradedCapability'), 'swSession warn'),
+            button(t('wb.refreshCapabilities'), () => refreshNow(), 'swSecondaryBtn swRecoverSaveBtn'),
+          ),
+        )
+      }
+    } else if (!draft) {
+      const rec = saveReceipts.get(detail.id)
+      if (rec) {
+        const recText =
+          rec.workbenchRevision != null
+            ? t('wb.savedReceipt', { rev: rec.revision, wbRev: rec.workbenchRevision })
+            : t('wb.savedProjectReceipt', { rev: rec.revision, seq: rec.snapshotSeq ?? 0 })
+        const pill = label(recText, 'swSaveReceipt')
+        pill.dataset.saveReceipt = 'true'
+        bar.append(pill)
+      }
+    }
     if (draft) renderSave(wbView, activeEditor, draft, canSave, baseWbData)
 
     const question = root.querySelector<HTMLInputElement>('.swQuestion')
@@ -3192,6 +4226,7 @@ function draw() {
         }
       : null
   const scroll = root.scrollTop
+  if (tab === 'community' && !canBrowseCommunity()) tab = signed() ? 'all' : 'quick'
   const head = group('head', top())
   if (!active && !creating) head.append(toolbar())
   const suggestion = state.projects.find((p) => p.id === suggestedId && p.id === state.focusedLinkedProjectId)
@@ -3213,7 +4248,9 @@ function draw() {
       ? newProject()
       : tab === 'quick'
         ? calculator()
-        : list()
+        : tab === 'community'
+          ? communityView()
+          : list()
   root.replaceChildren(head)
   if (state.update) root.append(updateBar())
   if (flow || state.auth.status === 'signing_in') {

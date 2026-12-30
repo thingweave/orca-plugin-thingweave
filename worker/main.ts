@@ -121,6 +121,7 @@ export default async function activate(api: Host) {
         if (!auth.view().session) await studio.hydrateAuth()
         else await auth.retryPersist()
         void studio.checkForUpdate()
+        void studio.probePublicCapabilities()
         if (input?.refresh) await studio.refresh()
         return studio.snapshot(true)
       })
@@ -176,6 +177,11 @@ export default async function activate(api: Host) {
   handle('workspace.link', (v) => studio.link(v.id, v.workspace))
   handle('workspace.openLinked', studio.open)
   handle('sync.flushQueue', studio.flush)
+  handleRead('community.search', studio.searchCommunity)
+  handle('community.reuse', studio.reuseCommunity)
+  handleRead('community.publishStatus', studio.getCommunityPublishStatus)
+  handle('community.publishRequest', studio.requestCommunityPublish)
+  handle('community.unpublish', studio.unpublishCommunity)
   for (const event of ['workspace.created', 'workspace.removed', 'workspace.changed'] as const)
     api.events.on(event, (payload) =>
       serial(async () => {

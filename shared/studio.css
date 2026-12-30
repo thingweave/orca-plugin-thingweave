@@ -3674,3 +3674,308 @@ dialog.swGroupDialog .swGroupSubmitBtn:hover {
   overflow-wrap: anywhere;
 }
 .swCompare details { margin-bottom: 10px; }
+
+/* Community Solutions catalog, Publish drawer, Save receipts & Conflict recovery */
+.swRoot .swTopBar .swPublishBtn,
+.swRoot .swTopBar .swRecoverSaveBtn {
+  height: 28px;
+  padding: 0 10px;
+  margin: 0;
+  align-self: center;
+  font-size: 12px;
+  line-height: 20px;
+}
+.swSaveReceipt {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  background: var(--sw-selected, rgba(16, 185, 129, 0.14));
+  color: var(--sw-accent, #10b981);
+  border: 1px solid var(--sw-border-selected, rgba(16, 185, 129, 0.35));
+  white-space: nowrap;
+}
+.classicSaveReceipt {
+  margin-top: 4px;
+  align-self: flex-start;
+  background: rgba(16, 185, 129, 0.12);
+  color: #059669;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+.swDegradedSave {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.swDegradedSave .swSession.warn {
+  color: var(--sw-pending-fg, #f59e0b);
+}
+.swConflictSummary {
+  margin: 8px 0 4px;
+  font-size: 12px;
+  line-height: 18px;
+}
+.swConflictActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.communityView {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 16px;
+}
+.communityHead {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.communityTitle {
+  font-size: 15px;
+  font-weight: 700;
+}
+.communitySubtitle {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+.communitySearchBar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.communitySearchInput {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+.communityList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.communityCard {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.communityCardHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.communityCardTitle {
+  font-size: 14px;
+  font-weight: 700;
+}
+.communityCardSummary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+.communityMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.communityMetaChip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.communityBom {
+  font-size: 12px;
+}
+.communityBomList {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.communityCardActions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.communityDegraded {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.publishDialog {
+  width: min(560px, 94vw);
+  max-height: 88vh;
+  overflow-y: auto;
+}
+.publishBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 8px;
+}
+.publishStatusRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.publishVisPill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--line);
+}
+.publishVisPill.is-published {
+  color: #059669;
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+}
+.publishVisPill.is-pending_public_review {
+  color: #d97706;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+}
+.publishVisPill.is-unknown {
+  color: #dc2626;
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.1);
+}
+.publishIntro,
+.publishPrivacyNote,
+.publishLicenseHint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+.publishMetaGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+.publishMetaCell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+.publishPreviewBox {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+.publishConsentList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.publishConsentItem {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+}
+.publishConsentItem input {
+  margin-top: 2px;
+  flex: none;
+}
+.publishFeedback {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 18px;
+  border: 1px solid var(--line);
+}
+.publishFeedback.success {
+  color: #059669;
+  border-color: rgba(16, 185, 129, 0.4);
+  background: rgba(16, 185, 129, 0.1);
+}
+.publishFeedback.warn {
+  color: #d97706;
+  border-color: rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.1);
+}
+.publishRevisions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.publishRevisionRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.publishTechDetails {
+  font-size: 11px;
+}
+.publishTechDetails pre {
+  margin: 6px 0 0;
+  padding: 8px;
+  border-radius: 6px;
+  overflow-x: auto;
+  font-size: 11px;
+}
+.sourceLineageBadge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  background: var(--soft);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sourceLineageBadge.is-unpersisted {
+  border-color: var(--warn, #b45309);
+  color: var(--warn, #b45309);
+}
+
+
